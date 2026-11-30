@@ -39,6 +39,8 @@ class WhatsAppMonitor:
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self._ciclo_varredura = 0
+        self.status_conexao: str = "desconhecido"
+        self._ciclos_sem_conexao: int = 0
 
     def _obter_lista_ignorados(self) -> List[str]:
         """Retorna a lista normalizada de nomes de grupos/chats a ignorar."""
@@ -102,10 +104,13 @@ class WhatsAppMonitor:
         while time.time() - tempo_inicial < timeout_login:
             if self.page.locator(seletor_painel_conversas).count() > 0:
                 print("[WhatsApp] Sessão autenticada e pronta para uso!")
+                self.status_conexao = "conectado"
+                self._ciclos_sem_conexao = 0
                 self._fechar_modais_whatsapp()
                 return True
 
             if self.page.locator(seletor_qrcode).count() > 0:
+                self.status_conexao = "qr_code"
                 if self.headless:
                     print("[WhatsApp] ⚠️ QR Code necessário! Marque 'Modo Teste (Navegador Visível)' para escanear o QR Code.")
                 else:
@@ -127,6 +132,8 @@ class WhatsAppMonitor:
 
             time.sleep(1)
 
+        if self.status_conexao != "qr_code":
+            self.status_conexao = "sem_conexao"
         print("[WhatsApp] Tempo limite excedido para autenticação no WhatsApp Web.")
         return False
 
@@ -509,25 +516,79 @@ class WhatsAppMonitor:
         except Exception:
             return None
 
+    def _detectar_banner_sem_conexao(self) -> bool:
+        """Detecta avisos de queda de conexão/aparelho no topo da barra lateral (fora das mensagens)."""
+        try:
+            return bool(self.page.evaluate("""() => {
+                const icones = document.querySelectorAll(
+                    "[data-testid='alert-phone-connection'], [data-testid='alert-computer-connection'], " +
+                    "[data-icon='alert-phone'], [data-icon='alert-computer']"
+                );
+                for (const el of icones) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) return true;
+                }
+                const side = document.querySelector('#side');
+                if (!side) return false;
+                const pane = document.querySelector('#pane-side');
+                const topLimite = pane ? pane.getBoundingClientRect().top : 9999;
+                for (const el of side.querySelectorAll('div, span')) {
+                    const r = el.getBoundingClientRect();
+                    if (r.height <= 0 || r.top >= topLimite) continue;
+                    const txt = (el.innerText || '').toLowerCase();
+                    if (
+                        txt.includes('computador sem conex') ||
+                        txt.includes('telefone desconectado') ||
+                        txt.includes('tentando conectar') ||
+                        txt.includes('phone not connected') ||
+                        txt.includes('computer not connected') ||
+                        txt.includes('trying to reach phone')
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }"""))
+        except Exception:
+            return False
+
     def _garantir_sessao_ativa(self) -> bool:
         """Verifica se o WhatsApp Web continua conectado (ou se caiu/pediu QR Code) e tenta recuperar."""
         try:
             if not self.page or self.page.is_closed():
                 print("[WhatsApp - Auto-Recuperação] 🔄 Janela do WhatsApp fechada detectada! Reabrindo...")
+                self.status_conexao = "sem_conexao"
                 self.iniciar()
                 return self.abrir_e_garantir_login()
 
-            if self.page.locator("#pane-side, div[aria-label='Lista de conversas'], #main").count() > 0:
-                return True
-
             if self.page.locator("canvas[aria-label='Scan me!'], div[data-ref]").count() > 0:
+                self.status_conexao = "qr_code"
+                self._ciclos_sem_conexao = 0
                 print("[WhatsApp - Alerta] ⚠️ Sessão desconectada (QR Code necessário)! Escaneie novamente para retomar a leitura.")
                 return False
 
+            if self.page.locator("#pane-side, div[aria-label='Lista de conversas'], #main").count() > 0:
+                if self._detectar_banner_sem_conexao():
+                    self.status_conexao = "sem_conexao"
+                    self._ciclos_sem_conexao += 1
+                    print(f"[WhatsApp - Alerta] ⚠️ WhatsApp sem conexão ({self._ciclos_sem_conexao}/3 ciclos consecutivos).")
+                    if self._ciclos_sem_conexao >= 3:
+                        print("[WhatsApp - Auto-Recuperação] 🔄 Sem conexão persistente por 3 ciclos; recarregando WhatsApp Web...")
+                        self._ciclos_sem_conexao = 0
+                        self.page.reload(wait_until="load", timeout=30000)
+                        return self.abrir_e_garantir_login(timeout_login=30)
+                    return True
+
+                self.status_conexao = "conectado"
+                self._ciclos_sem_conexao = 0
+                return True
+
+            self.status_conexao = "sem_conexao"
             print("[WhatsApp - Auto-Recuperação] 🔄 Lista de conversas ausente; recarregando WhatsApp Web...")
             self.page.reload(wait_until="load", timeout=30000)
             return self.abrir_e_garantir_login(timeout_login=45)
         except Exception as err:
+            self.status_conexao = "sem_conexao"
             print(f"[WhatsApp - Auto-Recuperação] Falha ao validar sessão: {err}")
             try:
                 self.iniciar()

@@ -177,6 +177,15 @@ class App(tk.Tk):
         )
         self.lbl_status_texto.pack(side=tk.LEFT)
 
+        self.lbl_status_zap = tk.Label(
+            frame_status,
+            text="",
+            font=("Arial", 9, "bold"),
+            padx=8,
+            pady=2,
+        )
+        self.lbl_status_zap.pack(side=tk.LEFT, padx=(12, 0))
+
         # Botão de Auto-Update e Selo de Versão no Topo Direito
         self.btn_atualizar = ttk.Button(
             frame_status,
@@ -715,6 +724,37 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir o arquivo: {e}")
 
+    def _atualizar_status_zap_ui(self, status_zap: str) -> None:
+        """Atualiza o selo visual de conexão do WhatsApp na barra superior."""
+        if not hasattr(self, "lbl_status_zap"):
+            return
+        if status_zap == "conectado":
+            self.lbl_status_zap.config(
+                text="🟢 WhatsApp: Conectado",
+                fg="#155724",
+                bg="#d4edda",
+                relief=tk.GROOVE,
+                bd=1,
+            )
+        elif status_zap == "sem_conexao":
+            self.lbl_status_zap.config(
+                text="⚠️ WhatsApp sem conexão — tentando reconectar",
+                fg="#856404",
+                bg="#fff3cd",
+                relief=tk.GROOVE,
+                bd=1,
+            )
+        elif status_zap == "qr_code":
+            self.lbl_status_zap.config(
+                text="🔴 WhatsApp DESCONECTADO — QR Code necessário!",
+                fg="#ffffff",
+                bg="#dc3545",
+                relief=tk.SOLID,
+                bd=1,
+            )
+        else:
+            self.lbl_status_zap.config(text="", bg=self.cget("bg"), relief=tk.FLAT, bd=0)
+
     def _definir_estado(self, rodando: bool, mensagem: str = None):
         self.esta_executando = rodando
         if rodando:
@@ -729,6 +769,7 @@ class App(tk.Tk):
         else:
             self.lbl_status_circulo.config(text="●", fg="#dc3545")
             self.lbl_status_texto.config(text=mensagem or "Automação Parada")
+            self._atualizar_status_zap_ui("")
             self.btn_iniciar.config(state=tk.NORMAL)
             self.btn_parar.config(state=tk.DISABLED)
             self.btn_ciclo_unico.config(state=tk.NORMAL)
@@ -840,6 +881,7 @@ class App(tk.Tk):
                                 chat_alvo=self.var_whatsapp_chat.get().strip(),
                             ) as zap:
                                 if not zap.abrir_e_garantir_login():
+                                    self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
                                     print("[Painel - Watchdog] WhatsApp não autenticou; nova tentativa em 15s...")
                                     for _ in range(15):
                                         if self.evento_parar.is_set():
@@ -847,6 +889,7 @@ class App(tk.Tk):
                                         time.sleep(1)
                                     continue
 
+                                self.after(0, lambda: self._atualizar_status_zap_ui("conectado"))
                                 print("[Painel] WhatsApp Web conectado e pronto na tela.")
 
                                 # 2. Abre o ERP uma única vez, faz login e posiciona no Rec_1020
@@ -873,6 +916,7 @@ class App(tk.Tk):
 
                                             # Varre novas mensagens no WhatsApp aberto
                                             zap.ler_mensagens_e_enfileirar()
+                                            self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
                                             self.after(0, self._atualizar_metricas)
 
                                             # Processa notas pendentes diretamente no ERP já aberto
