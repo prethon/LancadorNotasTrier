@@ -18,6 +18,23 @@ from .reporter import registrar_duplicidade
 
 CHECKPOINT_FILE = DATA_DIR / "whatsapp_checkpoint.json"
 
+MENSAGENS_RESPOSTA_GRUPO: Dict[str, str] = {
+    "produto_sem_cadastro": (
+        "⚠️ Essa nota possui itens sem cadastro no sistema e será lançada "
+        "posteriormente assim que o cadastro for concluído."
+    ),
+    "nota_inexistente": (
+        "🔎 Essa nota ainda não chegou no sistema. Por favor, confira se o número foi "
+        "digitado corretamente (se estiver certo, basta aguardar e enviar novamente mais tarde)."
+    ),
+    "duplicada_erp": "🔁 Essa nota já foi lançada antes no sistema.",
+}
+
+
+def obter_mensagem_resposta_grupo(status: str) -> Optional[str]:
+    """Retorna a frase de resposta padrão no grupo para avisos úteis à loja."""
+    return MENSAGENS_RESPOSTA_GRUPO.get((status or "").strip())
+
 
 class WhatsAppMonitor:
     def __init__(
@@ -396,6 +413,11 @@ class WhatsAppMonitor:
             "alerta de erro no lançamento",
             "relatório horário",
             "relatorio horario",
+            "possui itens sem cadastro no sistema",
+            "ainda não chegou no sistema",
+            "ainda nao chegou no sistema",
+            "já foi lançada antes no sistema",
+            "ja foi lancada antes no sistema",
         )
         return any(assinatura in texto_low for assinatura in assinaturas_alerta)
 
@@ -814,33 +836,149 @@ class WhatsAppMonitor:
 
         return len(todas_novas_notas), todas_novas_notas
 
+    def _localizar_balao_nota(self, numero_nota: str, origem_contato: Optional[str] = None):
+        """
+        Abre a conversa de origem (se necessário) e retorna o balão mais recente da NF
+        enviado pela loja/usuário, ignorando mensagens enviadas pelo próprio robô.
+        """
+        alvo_fixo = (self.chat_alvo or "").strip()
+        destino_chat = alvo_fixo if alvo_fixo else origem_contato
+        if destino_chat and destino_chat not in ("Chat_Ativo", "Loja_WhatsApp"):
+            chat_atual = self._obter_chat_aberto_atual() or ""
+            if not self._chat_corresponde_destino(chat_atual, destino_chat):
+                self.selecionar_chat_alvo(destino_chat)
+                time.sleep(1)
+
+        num_limpo = str(numero_nota).strip()
+        num_sem_zero = num_limpo.lstrip("0") or num_limpo
+        candidatos_num = [num_limpo] if num_sem_zero == num_limpo else [num_limpo, num_sem_zero]
+
+        for termo_nf in candidatos_num:
+            bolhas = self.page.locator(
+                f"#main div[data-id]:has-text('{termo_nf}'), "
+                f"#main div.message-in:has-text('{termo_nf}'), "
+                f"#main div.message-out:has-text('{termo_nf}')"
+            )
+            total = bolhas.count()
+            for idx in range(total - 1, -1, -1):
+                cand = bolhas.nth(idx)
+                try:
+                    txt = cand.inner_text()
+                except Exception:
+                    txt = ""
+                if txt and self._eh_mensagem_alerta_bot(txt):
+                    continue
+                return cand
+        return None
+
+    def responder_mensagem_nota(
+        self,
+        numero_nota: str,
+        mensagem_resposta: str,
+        origem_contato: Optional[str] = None,
+    ) -> bool:
+        """
+        Localiza a mensagem da nota no WhatsApp Web e envia uma resposta citando-a (Responder/Reply).
+        """
+        if not mensagem_resposta or not mensagem_resposta.strip():
+            return False
+
+        try:
+            alvo = self._localizar_balao_nota(numero_nota, origem_contato=origem_contato)
+            if alvo is None:
+                print(f"[WhatsApp] Aviso: mensagem da NF {numero_nota} não encontrada para responder no chat.")
+                return False
+
+            print(f"[WhatsApp] Respondendo mensagem da NF {numero_nota} no chat...")
+            alvo.scroll_into_view_if_needed()
+            time.sleep(0.3)
+
+            try:
+                self.page.mouse.move(10, 10)
+            except Exception:
+                pass
+
+            bolha_interna = alvo.locator("div[data-pre-plain-text], span.selectable-text").first
+            alvo_hover = bolha_interna if bolha_interna.count() > 0 else alvo
+            try:
+                alvo_hover.hover(timeout=5000)
+            except Exception:
+                try:
+                    alvo_hover.hover(force=True, timeout=3000)
+                except Exception:
+                    pass
+            time.sleep(0.5)
+
+            abriu_resposta = False
+            seletor_item_responder = (
+                "[role='menuitem']:has-text('Responder'), [role='menuitem']:has-text('Reply'), "
+                "div[aria-label='Responder'], div[aria-label='Reply'], li:has-text('Responder')"
+            )
+
+            # Estratégia A: botão de menu (seta) que aparece no hover do balão
+            btn_menu = alvo.locator(
+                "button[aria-label*='Menu' i], div[aria-label*='Menu' i], "
+                "span[data-icon='down-context'], [data-testid='menu-context-icon']"
+            )
+            if btn_menu.count() > 0 and btn_menu.first.is_visible():
+                try:
+                    btn_menu.first.click(timeout=3000)
+                    time.sleep(0.4)
+                    item_resp = self.page.locator(seletor_item_responder)
+                    if item_resp.count() > 0 and item_resp.first.is_visible():
+                        item_resp.first.click(timeout=5000)
+                        time.sleep(0.5)
+                        abriu_resposta = True
+                except Exception:
+                    pass
+
+            # Estratégia B: clique com botão direito no balão -> "Responder"
+            if not abriu_resposta:
+                try:
+                    alvo_hover.click(button="right", force=True, timeout=5000)
+                    time.sleep(0.5)
+                    item_resp = self.page.locator(seletor_item_responder)
+                    if item_resp.count() > 0 and item_resp.first.is_visible():
+                        item_resp.first.click(timeout=5000)
+                        time.sleep(0.5)
+                        abriu_resposta = True
+                    else:
+                        self.page.keyboard.press("Escape")
+                except Exception:
+                    pass
+
+            if not abriu_resposta:
+                print(f"[WhatsApp] Aviso: opção 'Responder' não apareceu para a NF {numero_nota}.")
+                return False
+
+            campo_msg = self.page.locator("div[contenteditable='true'][data-tab='10'], footer div[contenteditable='true']")
+            if campo_msg.count() > 0:
+                campo_msg.first.click(timeout=5000)
+                campo_msg.first.fill(mensagem_resposta.strip())
+                self.page.keyboard.press("Enter")
+                time.sleep(0.8)
+                print(f"[WhatsApp] 💬 Resposta enviada na mensagem da NF {numero_nota}!")
+                return True
+
+            self.page.keyboard.press("Escape")
+            return False
+        except Exception as err:
+            print(f"[WhatsApp] Aviso ao responder à mensagem da NF {numero_nota}: {err}")
+            return False
+
     def reagir_mensagem_nota_lancada(self, numero_nota: str, origem_contato: Optional[str] = None) -> bool:
         """
         Localiza a mensagem correspondente à nota lançada no WhatsApp Web
-        e reage com o emoji ✅ para confirmar à loja o lançamento bem-sucedido.
+        e reage com o emoji 👍 para confirmar à loja o lançamento bem-sucedido.
         Se origem_contato for informada, abre a conversa da loja antes de reagir.
         """
         try:
-            alvo_fixo = (self.chat_alvo or "").strip()
-            destino_reacao = alvo_fixo if alvo_fixo else origem_contato
-            if destino_reacao and destino_reacao not in ("Chat_Ativo", "Loja_WhatsApp"):
-                # Só pesquisa se o chat atual aberto ainda não for o do grupo/origem
-                chat_atual = self._obter_chat_aberto_atual() or ""
-                if not self._chat_corresponde_destino(chat_atual, destino_reacao):
-                    self.selecionar_chat_alvo(destino_reacao)
-                    time.sleep(1)
-
             print(f"[WhatsApp] Procurando mensagem da NF {numero_nota} para reagir com 👍...")
-            bolhas = self.page.locator(
-                f"#main div[data-id]:has-text('{numero_nota}'), "
-                f"#main div.message-in:has-text('{numero_nota}'), "
-                f"#main div.message-out:has-text('{numero_nota}')"
-            )
-            if bolhas.count() == 0:
+            alvo = self._localizar_balao_nota(numero_nota, origem_contato=origem_contato)
+            if alvo is None:
                 print(f"[WhatsApp] Aviso: mensagem da NF {numero_nota} não encontrada no chat aberto para reagir.")
                 return False
 
-            alvo = bolhas.last
             alvo.scroll_into_view_if_needed()
             time.sleep(0.3)
 

@@ -39,7 +39,7 @@ from src.database import (
 )
 from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada, listar_resumo_relatorio
 from src.erp import ERPLancador
-from src.whatsapp import WhatsAppMonitor
+from src.whatsapp import WhatsAppMonitor, obter_mensagem_resposta_grupo
 from src.backup import executar_backup
 from src.updater import (
     obter_versao_local,
@@ -1034,12 +1034,19 @@ class App(tk.Tk):
                                                         break
 
                                                     # Se lançada com sucesso, reage com 👍 no WhatsApp já aberto
+                                                    chat_reacao = nota.get("chat_origem") or origem
                                                     if st == "lancado":
-                                                        chat_reacao = nota.get("chat_origem") or origem
                                                         try:
                                                             zap.reagir_mensagem_nota_lancada(num, origem_contato=chat_reacao)
                                                         except Exception as err_reagir:
                                                             print(f"[WhatsApp] Aviso ao reagir com 👍: {err_reagir}")
+                                                    else:
+                                                        msg_grupo = obter_mensagem_resposta_grupo(st)
+                                                        if msg_grupo:
+                                                            try:
+                                                                zap.responder_mensagem_nota(num, msg_grupo, origem_contato=chat_reacao)
+                                                            except Exception as err_resp:
+                                                                print(f"[WhatsApp] Aviso ao responder NF {num} no chat: {err_resp}")
 
                                                     # Dispara alerta de inconsistência/boleto se configurado
                                                     self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
@@ -1132,12 +1139,19 @@ class App(tk.Tk):
                             if st == "adiado":
                                 print("[Painel] ERP indisponível no momento; interrompendo lote neste ciclo.")
                                 break
+                            chat_reacao = nota.get("chat_origem") or nota["origem_contato"]
                             if st == "lancado":
-                                chat_reacao = nota.get("chat_origem") or nota["origem_contato"]
                                 try:
                                     zap.reagir_mensagem_nota_lancada(nota["numero_nota"], origem_contato=chat_reacao)
                                 except Exception as e:
                                     print(f"[WhatsApp] Aviso ao reagir com 👍: {e}")
+                            else:
+                                msg_grupo = obter_mensagem_resposta_grupo(st)
+                                if msg_grupo:
+                                    try:
+                                        zap.responder_mensagem_nota(nota["numero_nota"], msg_grupo, origem_contato=chat_reacao)
+                                    except Exception as e:
+                                        print(f"[WhatsApp] Aviso ao responder NF {nota['numero_nota']} no chat: {e}")
                             self._enviar_alertas_whatsapp(zap, num_alerta, res, nota["numero_nota"], nota["origem_contato"])
             print("[Painel] Ciclo concluído com sucesso.")
 

@@ -13,7 +13,7 @@ from src.database import (
     obter_notas_pendentes,
     obter_resumo_estatisticas,
 )
-from src.whatsapp import WhatsAppMonitor, CHECKPOINT_FILE
+from src.whatsapp import WhatsAppMonitor, CHECKPOINT_FILE, obter_mensagem_resposta_grupo
 from src.erp import ERPLancador
 from src.backup import executar_backup
 
@@ -123,6 +123,7 @@ def etapa_confirmar_whatsapp(resultados: List[Dict[str, Any]], numero_alerta: st
     Nunca roda simultaneamente com o ERP para evitar conflitos de Playwright.
     """
     notas_sucesso = [r for r in resultados if r.get("status") == "lancado"]
+    respostas_grupo = [r for r in resultados if obter_mensagem_resposta_grupo(r.get("status", ""))]
     alertas_pendentes: List[str] = []
 
     if numero_alerta:
@@ -161,7 +162,7 @@ def etapa_confirmar_whatsapp(resultados: List[Dict[str, Any]], numero_alerta: st
                     f"Origem: {origem}"
                 )
 
-    if not notas_sucesso and not alertas_pendentes:
+    if not notas_sucesso and not respostas_grupo and not alertas_pendentes:
         return
 
     print("\n>>> ETAPA 3: Confirmações e Alertas no WhatsApp Web")
@@ -174,6 +175,17 @@ def etapa_confirmar_whatsapp(resultados: List[Dict[str, Any]], numero_alerta: st
                     zap.reagir_mensagem_nota_lancada(num, origem_contato=origem)
                 except Exception as e:
                     print(f"[WhatsApp] Aviso ao reagir com emoji: {e}")
+
+            for r in respostas_grupo:
+                msg_grupo = obter_mensagem_resposta_grupo(r.get("status", ""))
+                if not msg_grupo:
+                    continue
+                try:
+                    num = r.get("numero_nota")
+                    origem = r.get("chat_origem") or r.get("origem")
+                    zap.responder_mensagem_nota(num, msg_grupo, origem_contato=origem)
+                except Exception as e:
+                    print(f"[WhatsApp] Aviso ao responder no chat sobre NF {r.get('numero_nota')}: {e}")
 
             for msg in alertas_pendentes:
                 try:
