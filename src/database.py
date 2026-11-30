@@ -104,6 +104,18 @@ def obter_nota_por_id(id_unico: str) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
+def obter_notas_por_status(status: str) -> List[Dict[str, Any]]:
+    """Retorna todas as notas que estão em um status específico, ordenadas da mais antiga para a mais nova."""
+    init_db()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM notas WHERE status = ? ORDER BY criado_em ASC",
+            (status.strip(),),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
 def agendar_verificacao_duplicidade(
     origem_contato: str,
     numero_nota: str,

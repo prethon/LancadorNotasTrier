@@ -1138,6 +1138,53 @@ class ERPLancador:
             print(f"[ERP - Aviso] Falha ao reconsultar status real da NF {numero_nota}: {err_ver}")
             return None
 
+    def verificar_nota_ja_importada(self, numero_nota: str) -> Optional[bool]:
+        """
+        Consulta na aba 'Importadas' do Rec_1020 se uma nota (ex: que estava em s/ Cadastro)
+        já foi cadastrada e lançada manualmente no ERP.
+        Retorna True se constar em Importadas, False caso contrário, ou None se o ERP falhar.
+        """
+        try:
+            if not self.verificar_ou_recuperar_sessao():
+                return None
+
+            if self._modal_visivel_aberto(incluir_iframe=True):
+                self._fechar_iframe_ou_sair()
+            if self._modal_visivel_aberto(incluir_iframe=True):
+                self.page.reload(wait_until="load", timeout=30000)
+                time.sleep(1.2)
+                if not self.verificar_ou_recuperar_sessao():
+                    return None
+
+            self._limpar_filtros_tela()
+            campo_nota = self._obter_campo_nota()
+            if campo_nota.count() == 0 or not campo_nota.first.is_visible():
+                filtros = self.page.get_by_text("Filtros Avançados")
+                if filtros.count() > 0:
+                    filtros.first.click()
+                    time.sleep(0.5)
+                campo_nota = self._obter_campo_nota()
+
+            if campo_nota.count() == 0:
+                return None
+
+            if not self._preencher_filtro_nota(campo_nota, str(numero_nota).strip()):
+                return False
+
+            self._selecionar_filtro("Importadas")
+            self.page.get_by_role("button", name="Consultar [F3]").first.click()
+            time.sleep(1.8)
+            return self.page.get_by_role("button", name="Submit").count() > 0
+        except Exception as err:
+            print(f"[ERP - Aviso] Falha ao verificar NF {numero_nota} em Importadas: {err}")
+            return None
+        finally:
+            try:
+                self._selecionar_filtro("Não Importadas")
+                self._limpar_filtros_tela()
+            except Exception:
+                pass
+
     def _registrar_falha_segura(
         self,
         id_unico: str,

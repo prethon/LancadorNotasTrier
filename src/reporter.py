@@ -75,6 +75,63 @@ def _adicionar_ao_relatorio(caminho_arquivo: Path, cabecalho: list, linha: list)
             return
 
 
+def remover_nota_do_relatorio(nome_arquivo: str, numero_nota: str) -> int:
+    """
+    Remove todas as ocorrências de uma nota específica do arquivo CSV informado
+    (aceitando com ou sem zeros à esquerda), preservando o cabeçalho e demais linhas.
+    Retorna a quantidade de linhas removidas.
+    """
+    caminho = REPORTS_DIR / nome_arquivo
+    if not caminho.exists():
+        return 0
+
+    num_alvo = str(numero_nota).strip()
+    num_sem_zero = num_alvo.lstrip("0") or num_alvo
+
+    for tentativa in range(3):
+        try:
+            with open(caminho, mode="r", newline="", encoding="utf-8-sig") as f:
+                linhas = list(csv.reader(f, delimiter=";"))
+
+            if len(linhas) <= 1:
+                return 0
+
+            cabecalho = linhas[0]
+            restantes = []
+            removidas = 0
+            for linha in linhas[1:]:
+                if len(linha) > 1:
+                    cod = linha[1].strip()
+                    cod_sem_zero = cod.lstrip("0") or cod
+                    if cod == num_alvo or cod_sem_zero == num_sem_zero:
+                        removidas += 1
+                        continue
+                restantes.append(linha)
+
+            if removidas == 0:
+                return 0
+
+            with open(caminho, mode="w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow(cabecalho)
+                writer.writerows(restantes)
+
+            return removidas
+        except PermissionError:
+            if tentativa < 2:
+                time.sleep(0.3)
+            else:
+                print(
+                    f"[Relatório - Aviso] '{nome_arquivo}' bloqueado pelo Excel; "
+                    f"não foi possível remover a NF {num_alvo} agora."
+                )
+                return 0
+        except Exception as err:
+            print(f"[Relatório - Aviso] Falha ao remover NF {num_alvo} de '{nome_arquivo}': {err}")
+            return 0
+    return 0
+
+
 def registrar_nota_lancada(numero_nota: str, origem_contato: str, detalhes: str = "Lançamento concluído com sucesso") -> None:
     """Registra uma nota lançada com sucesso em reports/notas_lancadas.csv."""
     arquivo = REPORTS_DIR / "notas_lancadas.csv"

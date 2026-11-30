@@ -29,12 +29,15 @@ from src.database import (
     init_db,
     obter_resumo_estatisticas,
     obter_notas_pendentes,
+    obter_notas_por_status,
     inserir_nota,
+    atualizar_status_nota,
     gerar_id_unico,
     get_connection,
     reprocessar_erros,
     reabrir_nota_por_numero,
 )
+from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada
 from src.erp import ERPLancador
 from src.whatsapp import WhatsAppMonitor
 from src.backup import executar_backup
@@ -416,6 +419,19 @@ class App(tk.Tk):
         )
         btn_reprocessar_erros.pack(side=tk.RIGHT, padx=(0, 6))
 
+        self.btn_conferir_sem_cad = tk.Button(
+            frame_acoes_limpeza,
+            text="🔍 Conferir s/ Cadastro",
+            bg="#f8f9fa",
+            fg="#6f42c1",
+            font=("Arial", 8, "bold"),
+            relief=tk.GROOVE,
+            padx=8,
+            pady=2,
+            command=self._conferir_sem_cadastro_manual,
+        )
+        self.btn_conferir_sem_cad.pack(side=tk.RIGHT, padx=(0, 6))
+
         ttk.Label(
             frame_acoes_limpeza,
             text="* Preserva notas lançadas e pendentes mesmo com automação rodando.",
@@ -656,6 +672,15 @@ class App(tk.Tk):
             print(f"[Painel] Aviso ao limpar banco: {e}")
 
         self._atualizar_metricas()
+        print("\n" + "=" * 65)
+        print("[Painel] 🧹 Relatórios de inconsistências zerados com sucesso!")
+        print("[Painel] ✅ Notas lançadas e pendentes foram 100% preservadas.")
+        print("=" * 65 + "\n")
+        messagebox.showinfo(
+            "Sucesso",
+            "Relatórios de inconsistências foram limpos com sucesso!\n\n"
+            "Todas as notas Lançadas e Pendentes continuam intactas."
+        )
 
     def _reprocessar_erros(self):
         qtd = reprocessar_erros()
@@ -671,15 +696,78 @@ class App(tk.Tk):
                 "Reprocessar Erros",
                 "Não há notas com erro para reprocessar no momento.",
             )
-        print("\n" + "=" * 65)
-        print("[Painel] 🧹 Relatórios de inconsistências zerados com sucesso!")
-        print("[Painel] ✅ Notas lançadas e pendentes foram 100% preservadas.")
-        print("=" * 65 + "\n")
-        messagebox.showinfo(
-            "Sucesso",
-            "Relatórios de inconsistências foram limpos com sucesso!\n\n"
-            "Todas as notas Lançadas e Pendentes continuam intactas."
-        )
+
+    def _conciliar_notas_sem_cadastro(self, erp_inst: ERPLancador, zap_inst=None) -> int:
+        """
+        Verifica no ERP (aba 'Importadas') se notas marcadas como 'produto_sem_cadastro'
+        já foram lançadas manualmente após o cadastro dos produtos. Em caso positivo,
+        atualiza para 'lancado', remove de produtos_sem_cadastro.csv e reage 👍 se possível.
+        """
+        notas_sem_cad = obter_notas_por_status("produto_sem_cadastro")
+        if not notas_sem_cad:
+            return 0
+
+        print(f"[Painel] 🔍 Conferindo {len(notas_sem_cad)} nota(s) em 's/ Cadastro' na aba Importadas do ERP...")
+        resolvidas = 0
+        for nota in notas_sem_cad:
+            if self.evento_parar.is_set():
+                break
+            num = nota["numero_nota"]
+            origem = nota["origem_contato"]
+            id_unico = nota["id_unico"]
+
+            ja_importada = erp_inst.verificar_nota_ja_importada(num)
+            if ja_importada is True:
+                atualizar_status_nota(id_unico, "lancado", None)
+                remover_nota_do_relatorio("produtos_sem_cadastro.csv", num)
+                registrar_nota_lancada(num, origem, "Lançada manualmente após ajuste de cadastro")
+                print(f"[Painel] ✅ NF {num} encontrada em Importadas! Removida de s/ Cadastro e marcada como Lançada.")
+                resolvidas += 1
+                self.after(0, self._atualizar_metricas)
+
+                if zap_inst is not None:
+                    chat_reacao = nota.get("chat_origem") or origem
+                    try:
+                        zap_inst.reagir_mensagem_nota_lancada(num, origem_contato=chat_reacao)
+                    except Exception as err_reagir:
+                        print(f"[WhatsApp] Aviso ao reagir com 👍 na NF {num}: {err_reagir}")
+
+        return resolvidas
+
+    def _conferir_sem_cadastro_manual(self):
+        if self.esta_executando:
+            return
+        notas_sem_cad = obter_notas_por_status("produto_sem_cadastro")
+        if not notas_sem_cad:
+            messagebox.showinfo(
+                "Conferir s/ Cadastro",
+                "Não há notas em 's/ Cadastro' para conferir no momento.",
+            )
+            return
+
+        self._salvar_configuracoes_interface()
+        url = self.var_erp_url.get().strip()
+        user = self.var_erp_usuario.get().strip()
+        senha = self.var_erp_senha.get().strip()
+        headless = not self.var_modo_teste.get()
+
+        def tarefa_conferir():
+            resolvidas = 0
+            with ERPLancador(headless=headless, url=url, usuario=user, senha=senha) as erp_inst:
+                if erp_inst.login_e_navegar_para_entrada():
+                    resolvidas = self._conciliar_notas_sem_cadastro(erp_inst)
+            restantes = len(obter_notas_por_status("produto_sem_cadastro"))
+            self.after(
+                0,
+                lambda: messagebox.showinfo(
+                    "Conferência Concluída",
+                    f"Conferência finalizada!\n\n"
+                    f"• Já lançadas e removidas de s/ Cadastro: {resolvidas}\n"
+                    f"• Ainda aguardando lançamento no ERP: {restantes}",
+                ),
+            )
+
+        self._iniciar_tarefa(tarefa_conferir, f"Conferindo {len(notas_sem_cad)} nota(s) s/ Cadastro...")
 
     def _zerar_checkpoint(self):
         confirmar = messagebox.askyesno(
@@ -766,6 +854,8 @@ class App(tk.Tk):
             self.btn_apenas_zap.config(state=tk.DISABLED)
             self.btn_apenas_erp.config(state=tk.DISABLED)
             self.btn_testar_nota.config(state=tk.DISABLED)
+            if hasattr(self, "btn_conferir_sem_cad"):
+                self.btn_conferir_sem_cad.config(state=tk.DISABLED)
         else:
             self.lbl_status_circulo.config(text="●", fg="#dc3545")
             self.lbl_status_texto.config(text=mensagem or "Automação Parada")
@@ -776,6 +866,8 @@ class App(tk.Tk):
             self.btn_apenas_zap.config(state=tk.NORMAL)
             self.btn_apenas_erp.config(state=tk.NORMAL)
             self.btn_testar_nota.config(state=tk.NORMAL)
+            if hasattr(self, "btn_conferir_sem_cad"):
+                self.btn_conferir_sem_cad.config(state=tk.NORMAL)
 
     def _iniciar_tarefa(self, funcao_alvo, mensagem_status):
         if self.esta_executando:
@@ -868,6 +960,7 @@ class App(tk.Tk):
 
             backup_inicial_feito = False
             ultimo_backup = time.time()
+            ultima_checagem_sem_cad = time.time()
 
             try:
                 while not self.evento_parar.is_set():
@@ -948,6 +1041,11 @@ class App(tk.Tk):
 
                                                     # Dispara alerta de inconsistência/boleto se configurado
                                                     self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
+
+                                            # Conferência periódica de notas 's/ Cadastro' a cada 30 minutos (1800s)
+                                            if erp_pronto and (time.time() - ultima_checagem_sem_cad >= 1800):
+                                                self._conciliar_notas_sem_cadastro(erp, zap_inst=zap)
+                                                ultima_checagem_sem_cad = time.time()
 
                                             # Backup automático periódico a cada 6 horas
                                             if time.time() - ultimo_backup >= 21600:
