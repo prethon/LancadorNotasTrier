@@ -194,7 +194,11 @@ class WhatsAppMonitor:
                 return
 
             campo_busca = self.page.locator(
-                "div[contenteditable='true'][data-tab='3'], div[aria-label='Pesquisar texto da caixa']"
+                "#side div[contenteditable='true'][role='textbox'], "
+                "#side div[contenteditable='true'][data-tab='3'], "
+                "div[contenteditable='true'][data-tab='3'], "
+                "div[aria-label*='Caixa de texto de pesquisa'], "
+                "div[aria-label='Pesquisar texto da caixa']"
             )
             if campo_busca.count() > 0:
                 campo_busca.first.click(timeout=2000)
@@ -262,32 +266,135 @@ class WhatsAppMonitor:
             print(f"[WhatsApp] Aviso ao clicar no chat '{termo_limpo}' na lista lateral: {e}")
         return False
 
-    def _abrir_chat_por_nome_ou_numero(self, termo: str) -> bool:
-        """Abre um chat clicando direto na lista lateral ou buscando e clicando no resultado."""
+    def _rolar_lista_chats_topo(self) -> None:
+        """Garante que a barra lateral (#pane-side) esteja no topo antes de procurar um chat."""
+        try:
+            self.page.evaluate("""() => {
+                const pane = document.querySelector('#pane-side');
+                if (pane) pane.scrollTop = 0;
+            }""")
+            time.sleep(0.25)
+        except Exception:
+            pass
+
+    def _clicar_resultado_busca_por_digitos(self, digitos_termo: str) -> bool:
+        """Clica em uma linha de resultado cujo título ou subtítulo de telefone contenha os últimos 8 dígitos (ignora snippets de mensagens)."""
+        if len(digitos_termo) < 8:
+            return False
+        ultimos8 = digitos_termo[-8:]
+        ultimos8_hifen = f"{ultimos8[:4]}-{ultimos8[4:]}"
+        try:
+            linhas = self.page.locator(
+                "#pane-side div[role='row'], #pane-side div[role='listitem'], "
+                "#pane-side div[data-testid='cell-frame-container']"
+            )
+            for idx in range(min(linhas.count(), 12)):
+                linha = linhas.nth(idx)
+                try:
+                    # Verifica apenas cabeçalho/título/telefone da linha (nunca a prévia de texto da mensagem)
+                    cabecalho = linha.evaluate("""el => {
+                        const titulos = Array.from(el.querySelectorAll('span[title], [data-testid=\"cell-frame-title\"]'));
+                        return titulos.map(t => t.getAttribute('title') || t.textContent || '').join(' ');
+                    }""") or ""
+                    cab_digits = re.sub(r"\D", "", cabecalho)
+                    if ultimos8 in cabecalho or ultimos8_hifen in cabecalho or ultimos8 in cab_digits:
+                        linha.scroll_into_view_if_needed()
+                        linha.click(timeout=5000)
+                        time.sleep(1.2)
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    def _abrir_chat_via_url_telefone(self, digitos: str) -> bool:
+        """Fallback direto via web.whatsapp.com/send?phone=... quando o chat não aparece na busca."""
+        if len(digitos) < 8:
+            return False
+        candidatos = [digitos]
+        # Se tiver formato BR com DDI 55 + DDD + 9 + 8 dígitos (13 dígitos), inclui também variante sem o 9º dígito
+        if len(digitos) == 13 and digitos.startswith("55") and digitos[4] == "9":
+            candidatos.append(digitos[:4] + digitos[5:])
+
+        for numero in candidatos:
+            try:
+                url = f"https://web.whatsapp.com/send?phone={numero}"
+                self.page.goto(url, wait_until="load", timeout=45000)
+                seletor_pronto = "#main footer div[contenteditable='true'], div[data-testid='popup-controls-ok']"
+                self.page.wait_for_selector(seletor_pronto, timeout=20000)
+
+                btn_ok_invalido = self.page.locator("div[data-testid='popup-controls-ok'], button:has-text('OK')")
+                if btn_ok_invalido.count() > 0 and btn_ok_invalido.first.is_visible():
+                    try:
+                        btn_ok_invalido.first.click(timeout=2000)
+                    except Exception:
+                        pass
+                    continue
+
+                if self.page.locator("#main footer div[contenteditable='true']").count() > 0:
+                    time.sleep(0.8)
+                    return True
+            except Exception as e:
+                print(f"[WhatsApp] Aviso ao abrir chat direto para {numero}: {e}")
+        return False
+
+    def _abrir_chat_por_nome_ou_numero(self, termo: str, permitir_url_direta: bool = False) -> bool:
+        """Abre um chat clicando direto na lista lateral, buscando (com variações de telefone) ou via link direto."""
         if not termo or not termo.strip():
             return False
 
         termo_limpo = termo.strip()
+        chat_inicial = self._obter_chat_aberto_atual() or ""
+        self._rolar_lista_chats_topo()
         if self._clicar_chat_visivel_na_lista(termo_limpo):
             return True
 
-        campo_busca = self.page.locator("div[contenteditable='true'][data-tab='3'], div[aria-label='Pesquisar texto da caixa']")
+        digitos = re.sub(r"\D", "", termo_limpo)
+        consultas_busca = [termo_limpo]
+        if len(digitos) >= 8:
+            ultimos8 = digitos[-8:]
+            ultimos8_hifen = f"{ultimos8[:4]}-{ultimos8[4:]}"
+            for q in (ultimos8, ultimos8_hifen):
+                if q not in consultas_busca:
+                    consultas_busca.append(q)
+
+        campo_busca = self.page.locator(
+            "#side div[contenteditable='true'][role='textbox'], "
+            "#side div[contenteditable='true'][data-tab='3'], "
+            "div[contenteditable='true'][data-tab='3'], "
+            "div[aria-label*='Caixa de texto de pesquisa'], "
+            "div[aria-label='Pesquisar texto da caixa']"
+        )
         if campo_busca.count() > 0:
             try:
-                campo_busca.first.click(timeout=5000)
-                self.page.keyboard.press("ControlOrMeta+a")
-                self.page.keyboard.press("Backspace")
-                campo_busca.first.press_sequentially(termo_limpo, delay=30)
-                time.sleep(1.5)
-                if self._clicar_chat_visivel_na_lista(termo_limpo):
-                    return True
-                self.page.keyboard.press("Enter")
-                time.sleep(1.2)
-                return self._chat_corresponde_destino(self._obter_chat_aberto_atual() or "", termo_limpo)
+                for consulta in consultas_busca:
+                    campo_busca.first.click(timeout=5000)
+                    self.page.keyboard.press("ControlOrMeta+a")
+                    self.page.keyboard.press("Backspace")
+                    campo_busca.first.press_sequentially(consulta, delay=30)
+                    time.sleep(1.5)
+
+                    if self._clicar_chat_visivel_na_lista(termo_limpo):
+                        return True
+                    if len(digitos) >= 8 and self._clicar_resultado_busca_por_digitos(digitos):
+                        return True
+
+                    self.page.keyboard.press("Enter")
+                    time.sleep(1.2)
+                    chat_pos = self._obter_chat_aberto_atual() or ""
+                    if self._chat_corresponde_destino(chat_pos, termo_limpo):
+                        return True
             except Exception as e:
                 print(f"[WhatsApp] Aviso ao buscar chat '{termo_limpo}': {e}")
             finally:
                 self._limpar_busca_whatsapp()
+
+        if permitir_url_direta and len(digitos) >= 8:
+            print(f"[WhatsApp] Tentando abertura direta do contato '{termo_limpo}'...")
+            if self._abrir_chat_via_url_telefone(digitos):
+                return True
+
         return False
 
     def selecionar_chat_alvo(self, nome_chat: Optional[str] = None) -> str:
@@ -1241,13 +1348,22 @@ class WhatsAppMonitor:
         print(f"[WhatsApp - Alerta] Enviando notificação para '{destino}'...")
 
         try:
+            chat_anterior = self._obter_chat_aberto_atual() or ""
+            abriu_destino = self._chat_corresponde_destino(chat_anterior, destino)
+            if not abriu_destino:
+                abriu_destino = bool(self._abrir_chat_por_nome_ou_numero(destino, permitir_url_direta=True))
+
             chat_atual = self._obter_chat_aberto_atual() or ""
-            if not self._chat_corresponde_destino(chat_atual, destino):
-                self._abrir_chat_por_nome_ou_numero(destino)
-                chat_atual = self._obter_chat_aberto_atual() or ""
+            chat_grupo_alvo = (self.chat_alvo or "").strip().lower()
+            destino_confirmado = self._chat_corresponde_destino(chat_atual, destino) or (
+                abriu_destino
+                and bool(chat_atual)
+                and chat_atual != chat_anterior
+                and (not chat_grupo_alvo or chat_atual.strip().lower() != chat_grupo_alvo or destino.lower() == chat_grupo_alvo)
+            )
 
             # Trava de segurança: nunca envia alerta no chat errado
-            if not self._chat_corresponde_destino(chat_atual, destino):
+            if not destino_confirmado:
                 print(
                     f"[WhatsApp - Alerta] ⚠️ Não foi possível confirmar o chat '{destino}' "
                     f"(chat aberto: '{chat_atual}'). Alerta abortado para evitar envio na conversa errada."
