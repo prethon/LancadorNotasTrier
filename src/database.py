@@ -238,11 +238,11 @@ def atualizar_status_nota(
 ) -> None:
     """
     Atualiza o status da nota e incrementa tentativas em caso de erro.
-    Status válidos: 'pendente', 'verificar_duplicidade', 'aguardando_retry', 'lancado', 'duplicada_erp', 'produto_sem_cadastro', 'nota_inexistente', 'erro'
+    Status válidos: 'pendente', 'verificar_duplicidade', 'aguardando_retry', 'lancado', 'duplicada_erp', 'produto_sem_cadastro', 'medicamento_controlado', 'nota_inexistente', 'erro'
     """
     init_db()
     agora = datetime.now().isoformat()
-    incrementar_tentativa = 1 if novo_status in ("erro", "aguardando_retry", "duplicada_erp", "produto_sem_cadastro", "nota_inexistente") else 0
+    incrementar_tentativa = 1 if novo_status in ("erro", "aguardando_retry", "duplicada_erp", "produto_sem_cadastro", "medicamento_controlado", "nota_inexistente") else 0
 
     with get_connection() as conn:
         cursor = conn.cursor()

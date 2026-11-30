@@ -199,6 +199,20 @@ def registrar_produto_sem_cadastro(numero_nota: str, origem_contato: str, detalh
     )
 
 
+def registrar_medicamento_controlado(
+    numero_nota: str,
+    origem_contato: str,
+    detalhes: str = "Medicamento controlado/MS pendente (importação abortada para lançamento manual)",
+) -> None:
+    """Registra uma nota abortada por pendência de MS/Lote controlado em reports/medicamentos_controlados.csv."""
+    arquivo = REPORTS_DIR / "medicamentos_controlados.csv"
+    _adicionar_ao_relatorio(
+        arquivo,
+        CABECALHO_PADRAO,
+        [datetime.now().strftime("%d/%m/%Y %H:%M:%S"), numero_nota, origem_contato, detalhes],
+    )
+
+
 def registrar_nota_inexistente(numero_nota: str, origem_contato: str, detalhes: str = "Nota não existe no ERP") -> None:
     """Registra uma nota que não existe no ERP em reports/notas_inexistentes.csv."""
     arquivo = REPORTS_DIR / "notas_inexistentes.csv"

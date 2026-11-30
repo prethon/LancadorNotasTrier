@@ -16,6 +16,7 @@ from .reporter import (
     registrar_nota_lancada,
     registrar_duplicidade,
     registrar_produto_sem_cadastro,
+    registrar_medicamento_controlado,
     registrar_nota_inexistente,
     registrar_outro_erro,
     registrar_nota_sem_boleto,
@@ -236,6 +237,36 @@ class ERPLancador:
         except Exception as e:
             print(f"[ERP] Aviso ao selecionar filtro '{nome_opcao}': {e}")
 
+    @staticmethod
+    def _texto_indica_ms_lote(txt: str) -> bool:
+        """Identifica o modal 'Registros MS/Lote novos ou inválidos [Cad_0160]' de controlados/antimicrobianos."""
+        txt_up = (txt or "").upper()
+        if "REGISTROS MS/LOTE" in txt_up:
+            return True
+        if "MEDICAMENTOS PENDENTES DE AJUSTE" in txt_up:
+            return True
+        if "DIGITAR REG. MS" in txt_up and ("FINALIZAR" in txt_up or "ABORTAR IMPORTA" in txt_up):
+            return True
+        return False
+
+    @classmethod
+    def _texto_indica_contas_a_pagar(cls, txt: str) -> bool:
+        """Identifica a tela financeira 'Lançamento Contas a Pagar (NF-e) [Cad_0160]' sem colidir com MS/Lote."""
+        txt_up = (txt or "").upper()
+        if cls._texto_indica_ms_lote(txt_up):
+            return False
+        if "LANÇAMENTO CONTAS A PAGAR" in txt_up or "LANCAMENTO CONTAS A PAGAR" in txt_up:
+            return True
+        if "TOTAL DUPLICATAS" in txt_up and (
+            "COM CONTAS A PAGAR" in txt_up or "SEM CONTAS A PAGAR" in txt_up
+        ):
+            return True
+        if "CAD_0160]" in txt_up and (
+            "TOTAL DUPLICATAS" in txt_up or "TOTAL NOTA" in txt_up
+        ):
+            return True
+        return False
+
     def _analisar_contas_a_pagar(self, numero_nota: str) -> Dict[str, Any]:
         """Lê e analisa a tela Lançamento Contas a Pagar (NF-e) [Cad_0160]."""
         time.sleep(2)
@@ -249,27 +280,18 @@ class ERPLancador:
 
         texto_pagina = self.page.inner_text("body")
 
-        def _texto_indica_cad0160(txt: str) -> bool:
-            txt_up = (txt or "").upper()
-            if "CAD_0160]" in txt_up:
-                return True
-            return (
-                "TOTAL DUPLICATAS" in txt_up
-                and ("COM CONTAS A PAGAR" in txt_up or "SEM CONTAS A PAGAR" in txt_up)
-            )
-
         escopos_candidatos = []
         qtd_iframes = self.page.locator("iframe").count()
         for idx_f in range(qtd_iframes - 1, -1, -1):
             try:
                 fr_loc = self.page.frame_locator("iframe").nth(idx_f)
                 txt_f = fr_loc.locator("body").inner_text(timeout=1500)
-                if _texto_indica_cad0160(txt_f):
+                if self._texto_indica_contas_a_pagar(txt_f):
                     escopos_candidatos.append(fr_loc)
             except Exception:
                 pass
 
-        if _texto_indica_cad0160(texto_pagina):
+        if self._texto_indica_contas_a_pagar(texto_pagina):
             escopos_candidatos.append(self.page)
 
         tela_financeira_aberta = len(escopos_candidatos) > 0
@@ -609,17 +631,20 @@ class ERPLancador:
             print("[ERP] Clicando em Importar [F2]...")
             self.page.get_by_role("button", name="Importar [F2]").first.click()
 
-            # Aguarda até 25s pelo carregamento completo do iframe interno (ou interrompe se surgir alerta nativo)
+            # Aguarda até 25s pelo carregamento completo do iframe/modal interno (ou interrompe se surgir alerta nativo)
             for _ in range(50):
                 if self.dialog_mensagem:
                     break
+                pronto = False
                 qtd_iframes = self.page.locator("iframe").count()
                 if qtd_iframes > 0:
-                    pronto = False
                     for idx_f in range(qtd_iframes - 1, -1, -1):
                         try:
                             fr = self.page.frame_locator("iframe").nth(idx_f)
                             if fr.get_by_role("button", name="Continuar [F2]").count() > 0:
+                                pronto = True
+                                break
+                            if fr.get_by_role("button", name=re.compile(r"Abortar\s+importa", re.IGNORECASE)).count() > 0:
                                 pronto = True
                                 break
                             if fr.locator("body").count() > 0 and len(fr.locator("body").inner_text(timeout=500).strip()) > 20:
@@ -627,14 +652,21 @@ class ERPLancador:
                                 break
                         except Exception:
                             pass
-                    if pronto:
-                        break
+                if not pronto and self._modal_visivel_aberto(incluir_iframe=False):
+                    try:
+                        txt_modal = self.page.locator("div.modal_container").first.inner_text(timeout=500).strip()
+                        if len(txt_modal) > 20 or self._texto_indica_ms_lote(txt_modal):
+                            pronto = True
+                    except Exception:
+                        pass
+                if pronto:
+                    break
                 time.sleep(0.5)
 
-            # 7. Lê o Resumo de Importação ANTES de clicar em Continuar [F2] (captura rejeições imediatas)
+            # 7. Lê o Resumo/Modal de Importação ANTES de clicar em Continuar [F2] (captura rejeições e MS/Lote imediatos)
             importacao_confirmada_antes = False
-            if self.page.locator("iframe").count() > 0:
-                print("[ERP] Processando quadro interno (iframe)...")
+            if self.page.locator("iframe").count() > 0 or self._modal_visivel_aberto(incluir_iframe=True):
+                print("[ERP] Processando quadro/modal interno de importação...")
                 estado_antes = self._inspecionar_estado_importacao(max_tentativas=4, espera_s=0.6)
                 rejeicao_antes = self._tratar_rejeicao_importacao(estado_antes, id_unico, numero_nota, origem_contato)
                 if rejeicao_antes is not None:
@@ -642,6 +674,7 @@ class ERPLancador:
                 importacao_confirmada_antes = estado_antes["importacao_confirmada"]
 
                 try:
+                    clicou_continuar = False
                     for idx_f in range(self.page.locator("iframe").count() - 1, -1, -1):
                         frame = self.page.frame_locator("iframe").nth(idx_f)
                         btn_continuar = frame.get_by_role("button", name="Continuar [F2]")
@@ -649,9 +682,16 @@ class ERPLancador:
                             print("[ERP] Clicando em Continuar [F2] no iframe...")
                             btn_continuar.first.click(timeout=10000)
                             time.sleep(2)
+                            clicou_continuar = True
                             break
+                    if not clicou_continuar:
+                        btn_continuar_pg = self.page.get_by_role("button", name="Continuar [F2]")
+                        if btn_continuar_pg.count() > 0 and btn_continuar_pg.first.is_visible():
+                            print("[ERP] Clicando em Continuar [F2] no modal...")
+                            btn_continuar_pg.first.click(timeout=10000)
+                            time.sleep(2)
                 except Exception as err_frame:
-                    print(f"[ERP] Aviso ao processar iframe: {err_frame}")
+                    print(f"[ERP] Aviso ao processar quadro de importação: {err_frame}")
 
             # 8. LEITURA E VALIDAÇÃO PÓS-CONTINUAR (aguarda confirmação real, Cad_0160 ou rejeição)
             print("[ERP] Analisando tela de resumo de importação...")
@@ -669,6 +709,23 @@ class ERPLancador:
 
             # 9. AUDITORIA FINANCEIRA DA TELA DE CONTAS A PAGAR (CAD_0160)
             res_financeiro = self._analisar_contas_a_pagar(numero_nota)
+            if not res_financeiro.get("tela_financeira_aberta") and self._texto_indica_ms_lote(
+                self._coletar_textos_tela_e_iframes()
+            ):
+                rejeicao_ms = self._tratar_rejeicao_importacao(
+                    {
+                        "ms_lote_detectado": True,
+                        "importacao_confirmada": False,
+                        "texto": "",
+                        "resumo_rejeitou": False,
+                        "erro_produto_detectado": False,
+                    },
+                    id_unico,
+                    numero_nota,
+                    origem_contato,
+                )
+                if rejeicao_ms is not None:
+                    return rejeicao_ms
 
             # 10. PROVA OBRIGATÓRIA DE LANÇAMENTO (anti-falso-positivo)
             # Exige confirmação explícita de "NOTAS IMPORTADAS >= 1" OU que a própria NF apareça na tabela do Cad_0160
@@ -1046,6 +1103,7 @@ class ERPLancador:
             "texto": "",
             "importacao_confirmada": False,
             "cad0160_detectado": False,
+            "ms_lote_detectado": False,
             "resumo_rejeitou": False,
             "erro_produto_detectado": False,
         }
@@ -1056,13 +1114,8 @@ class ERPLancador:
                 re.search(r"NOTAS\s+IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
                 or re.search(r"TOTAL\s+(?:DE\s+)?(?:NOTAS\s+)?IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
             )
-            cad0160_detectado = (
-                "CAD_0160]" in texto_completo
-                or (
-                    "TOTAL DUPLICATAS" in texto_completo
-                    and ("COM CONTAS A PAGAR" in texto_completo or "SEM CONTAS A PAGAR" in texto_completo)
-                )
-            )
+            ms_lote_detectado = self._texto_indica_ms_lote(texto_completo)
+            cad0160_detectado = self._texto_indica_contas_a_pagar(texto_completo)
             resumo_rejeitou = bool(
                 re.search(r"NOTAS\s+N[ÃA]O\s+IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
                 and re.search(r"NOTAS\s+IMPORTADAS\s*:?\s*0\b", texto_completo)
@@ -1073,20 +1126,98 @@ class ERPLancador:
                 "texto": texto_completo,
                 "importacao_confirmada": importacao_confirmada,
                 "cad0160_detectado": cad0160_detectado,
+                "ms_lote_detectado": ms_lote_detectado,
                 "resumo_rejeitou": resumo_rejeitou,
                 "erro_produto_detectado": erro_produto_detectado,
             }
-            if importacao_confirmada or cad0160_detectado or erro_produto_detectado or resumo_rejeitou:
+            if ms_lote_detectado or importacao_confirmada or cad0160_detectado or erro_produto_detectado or resumo_rejeitou:
                 break
             if tentativa < max_tentativas - 1:
                 time.sleep(espera_s)
 
         return estado
 
+    def _abortar_importacao_controlado(self) -> None:
+        """
+        Clica em 'Abortar importação [Esc]' na tela 'Registros MS/Lote novos ou inválidos [Cad_0160]'
+        para cancelar a importação automática sem finalizar e retornar limpo à tela Rec_1020.
+        """
+        clicou = False
+        seletor_abortar = (
+            "button:has-text('Abortar'), "
+            "input[type='button'][value*='Abortar'], "
+            "input[type='submit'][value*='Abortar']"
+        )
+
+        try:
+            # 1. Tenta localizar o botão 'Abortar importação [Esc]' dentro dos iframes (do topo para baixo)
+            total_iframes = self.page.locator("iframe").count()
+            for idx in range(total_iframes - 1, -1, -1):
+                try:
+                    frame = self.page.frame_locator("iframe").nth(idx)
+                    btn = frame.get_by_role("button", name=re.compile(r"Abortar\s+importa", re.IGNORECASE))
+                    if btn.count() == 0:
+                        btn = frame.locator(seletor_abortar)
+                    for b_idx in range(btn.count()):
+                        cand = btn.nth(b_idx)
+                        if cand.is_visible():
+                            cand.scroll_into_view_if_needed()
+                            cand.click(timeout=5000)
+                            clicou = True
+                            time.sleep(1.2)
+                            break
+                    if clicou:
+                        break
+                except Exception:
+                    continue
+
+            # 2. Caso o modal de MS/Lote esteja direto na página (fora de iframe)
+            if not clicou:
+                try:
+                    btn_pg = self.page.get_by_role("button", name=re.compile(r"Abortar\s+importa", re.IGNORECASE))
+                    if btn_pg.count() == 0:
+                        btn_pg = self.page.locator(seletor_abortar)
+                    for b_idx in range(btn_pg.count()):
+                        cand = btn_pg.nth(b_idx)
+                        if cand.is_visible():
+                            cand.scroll_into_view_if_needed()
+                            cand.click(timeout=5000)
+                            clicou = True
+                            time.sleep(1.2)
+                            break
+                except Exception:
+                    pass
+
+            # 3. Fallback via Esc apenas se o botão não respondeu e o modal de MS/Lote continuar visível
+            if not clicou and self._texto_indica_ms_lote(self._coletar_textos_tela_e_iframes()):
+                try:
+                    self.page.keyboard.press("Escape")
+                    time.sleep(1.0)
+                except Exception:
+                    pass
+
+            # 4. Fecha eventual modal residual de resumo abaixo do MS/Lote
+            if self._modal_visivel_aberto(incluir_iframe=True):
+                self._fechar_iframe_ou_sair()
+
+            if self._modal_visivel_aberto(incluir_iframe=True):
+                print("[ERP - Aviso] Modal ainda aberto após abortar MS/Lote; recarregando tela Rec_1020...")
+                self.page.reload(wait_until="load", timeout=30000)
+                time.sleep(1.2)
+                self.verificar_ou_recuperar_sessao()
+        except Exception as err_abort:
+            print(f"[ERP - Aviso] Erro ao abortar importação de controlado: {err_abort}")
+
     def _tratar_rejeicao_importacao(
         self, estado: Dict[str, Any], id_unico: str, numero_nota: str, origem_contato: str
     ) -> Optional[Dict[str, Any]]:
-        """Classifica e encerra o lançamento se o resumo indicar produto sem cadastro ou rejeição."""
+        """Classifica e encerra o lançamento se surgir tela MS/Lote (controlado), produto sem cadastro ou rejeição."""
+        if estado.get("ms_lote_detectado"):
+            detalhe = "Medicamento controlado/antimicrobiano com pendência de MS/Lote (importação abortada para lançamento manual)"
+            print(f"[ERP - Controlado / MS] NF {numero_nota}: tela 'Registros MS/Lote novos ou inválidos' detectada. Abortando importação...")
+            self._abortar_importacao_controlado()
+            return self._marcar_medicamento_controlado(id_unico, numero_nota, origem_contato, detalhe)
+
         if estado["importacao_confirmada"]:
             return None
 
@@ -1297,6 +1428,12 @@ class ERPLancador:
         atualizar_status_nota(id_unico, "produto_sem_cadastro", msg)
         registrar_produto_sem_cadastro(numero_nota, origem, msg)
         return {"status": "produto_sem_cadastro", "mensagem": msg}
+
+    def _marcar_medicamento_controlado(self, id_unico: str, numero_nota: str, origem: str, msg: str) -> Dict[str, Any]:
+        print(f"[ERP - Medicamento Controlado] {msg}")
+        atualizar_status_nota(id_unico, "medicamento_controlado", msg)
+        registrar_medicamento_controlado(numero_nota, origem, msg)
+        return {"status": "medicamento_controlado", "mensagem": msg}
 
     def _marcar_nota_inexistente(self, id_unico: str, numero_nota: str, origem: str, msg: str) -> Dict[str, Any]:
         print(f"[ERP - Nota Inexistente] {msg}")

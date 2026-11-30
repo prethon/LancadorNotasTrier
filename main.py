@@ -51,6 +51,7 @@ def exibir_estatisticas() -> None:
     print(f"  • Lançadas com Sucesso: {stats.get('lancado', 0)}")
     print(f"  • Duplicidades no ERP:  {stats.get('duplicada_erp', 0)} (em reports/duplicidades.csv)")
     print(f"  • Produtos s/ Cadastro: {stats.get('produto_sem_cadastro', 0)} (em reports/produtos_sem_cadastro.csv)")
+    print(f"  • Controlados / Manual: {stats.get('medicamento_controlado', 0)} (em reports/medicamentos_controlados.csv)")
     print(f"  • Erros / Outros:       {stats.get('erro', 0)} (em reports/outros_erros.csv)")
     print("-" * 40 + "\n")
 
@@ -136,6 +137,12 @@ def etapa_confirmar_whatsapp(resultados: List[Dict[str, Any]], numero_alerta: st
                 alertas_pendentes.append(
                     f"⚠️ *Alerta Lançador de Notas*\n"
                     f"A *NF {num}* possui produtos pendentes de cadastro no ERP e não pôde ser importada!\n"
+                    f"Origem: {origem}"
+                )
+            elif st == "medicamento_controlado":
+                alertas_pendentes.append(
+                    f"💊 *Alerta Medicamento Controlado*\n"
+                    f"A *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\n"
                     f"Origem: {origem}"
                 )
             elif st == "nota_inexistente":

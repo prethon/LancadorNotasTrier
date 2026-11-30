@@ -384,6 +384,7 @@ class App(tk.Tk):
         self.card_lancadas = self._criar_card(frame_cards, "Lançadas", "0", "#28a745", arquivo_relatorio="notas_lancadas.csv")
         self.card_duplicadas = self._criar_card(frame_cards, "Duplicadas", "0", "#fd7e14", arquivo_relatorio="duplicidades.csv")
         self.card_sem_cadastro = self._criar_card(frame_cards, "s/ Cadastro", "0", "#6f42c1", arquivo_relatorio="produtos_sem_cadastro.csv")
+        self.card_controlados = self._criar_card(frame_cards, "💊 Controlados", "0", "#17a2b8", arquivo_relatorio="medicamentos_controlados.csv")
         self.card_inexistentes = self._criar_card(frame_cards, "Inexistentes", "0", "#e83e8c", arquivo_relatorio="notas_inexistentes.csv")
         self.card_erros = self._criar_card(frame_cards, "Outros Erros", "0", "#dc3545", arquivo_relatorio="outros_erros.csv")
         self.card_sem_boleto = self._criar_card(frame_cards, "⚠️ s/ Boletos", "0", "#d39e00", arquivo_relatorio="notas_sem_boleto.csv")
@@ -421,7 +422,7 @@ class App(tk.Tk):
 
         self.btn_conferir_sem_cad = tk.Button(
             frame_acoes_limpeza,
-            text="🔍 Conferir s/ Cadastro",
+            text="🔍 Conferir s/ Cad. e Control.",
             bg="#f8f9fa",
             fg="#6f42c1",
             font=("Arial", 8, "bold"),
@@ -639,7 +640,7 @@ class App(tk.Tk):
             "• Ficarão 100% PRESERVADOS:\n"
             "   - Todas as notas Lançadas com sucesso (notas_lancadas.csv)\n"
             "   - Todas as notas com status Pendente\n"
-            "   - Notas de Produtos sem Cadastro (baixadas automaticamente após lançamento no ERP)\n\n"
+            "   - Notas de Produtos sem Cadastro e Controlados (baixadas após lançamento manual)\n\n"
             "Esta ação pode ser feita mesmo com a automação em andamento.\n\n"
             "Deseja prosseguir?"
         )
@@ -666,7 +667,7 @@ class App(tk.Tk):
             with get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "DELETE FROM notas WHERE status NOT IN ('pendente', 'aguardando_retry', 'verificar_duplicidade', 'produto_sem_cadastro', 'lancado')"
+                    "DELETE FROM notas WHERE status NOT IN ('pendente', 'aguardando_retry', 'verificar_duplicidade', 'produto_sem_cadastro', 'medicamento_controlado', 'lancado')"
                 )
                 conn.commit()
         except Exception as e:
@@ -675,12 +676,12 @@ class App(tk.Tk):
         self._atualizar_metricas()
         print("\n" + "=" * 65)
         print("[Painel] 🧹 Relatórios de inconsistências zerados com sucesso!")
-        print("[Painel] ✅ Notas lançadas, pendentes e s/ Cadastro foram 100% preservadas.")
+        print("[Painel] ✅ Notas lançadas, pendentes, s/ Cadastro e Controlados foram preservadas.")
         print("=" * 65 + "\n")
         messagebox.showinfo(
             "Sucesso",
             "Relatórios de inconsistências foram limpos com sucesso!\n\n"
-            "Notas Lançadas, Pendentes e s/ Cadastro continuam intactas."
+            "Notas Lançadas, Pendentes, s/ Cadastro e Controlados continuam intactas."
         )
 
     def _reprocessar_erros(self):
@@ -700,61 +701,80 @@ class App(tk.Tk):
 
     def _conciliar_notas_sem_cadastro(self, erp_inst: ERPLancador, zap_inst=None) -> int:
         """
-        Verifica no ERP (aba 'Importadas') se notas marcadas como 'produto_sem_cadastro'
-        já foram lançadas manualmente após o cadastro dos produtos. Em caso positivo,
-        atualiza para 'lancado', remove de produtos_sem_cadastro.csv e reage 👍 se possível.
+        Verifica no ERP (aba 'Importadas') se notas em 's/ Cadastro' ou 'Controlados'
+        já foram lançadas manualmente. Em caso positivo, atualiza para 'lancado',
+        remove do CSV pendente e responde no grupo do WhatsApp se possível.
         """
-        notas_sem_cad = obter_notas_por_status("produto_sem_cadastro")
-        if not notas_sem_cad:
-            return 0
+        pendencias_config = (
+            (
+                "produto_sem_cadastro",
+                "produtos_sem_cadastro.csv",
+                "s/ Cadastro",
+                "Lançada manualmente após ajuste de cadastro",
+                "✅ Essa nota já teve os itens cadastrados e foi lançada no sistema.",
+                "que aguardava cadastro de itens",
+            ),
+            (
+                "medicamento_controlado",
+                "medicamentos_controlados.csv",
+                "Controlados",
+                "Controlado lançado manualmente no ERP",
+                "✅ Essa nota (medicamento controlado) já foi lançada no sistema.",
+                "que aguardava lançamento manual (controlado)",
+            ),
+        )
 
-        print(f"[Painel] 🔍 Conferindo {len(notas_sem_cad)} nota(s) em 's/ Cadastro' na aba Importadas do ERP...")
         resolvidas = 0
-        for nota in notas_sem_cad:
-            if self.evento_parar.is_set():
-                break
-            num = nota["numero_nota"]
-            origem = nota["origem_contato"]
-            id_unico = nota["id_unico"]
+        for status_alvo, arquivo_csv, rotulo, desc_lancada, msg_citada, desc_direta in pendencias_config:
+            notas_pendentes = obter_notas_por_status(status_alvo)
+            if not notas_pendentes:
+                continue
 
-            ja_importada = erp_inst.verificar_nota_ja_importada(num)
-            if ja_importada is True:
-                atualizar_status_nota(id_unico, "lancado", None)
-                remover_nota_do_relatorio("produtos_sem_cadastro.csv", num)
-                registrar_nota_lancada(num, origem, "Lançada manualmente após ajuste de cadastro")
-                print(f"[Painel] ✅ NF {num} encontrada em Importadas! Removida de s/ Cadastro e marcada como Lançada.")
-                resolvidas += 1
-                self.after(0, self._atualizar_metricas)
+            print(f"[Painel] 🔍 Conferindo {len(notas_pendentes)} nota(s) em '{rotulo}' na aba Importadas do ERP...")
+            for nota in notas_pendentes:
+                if self.evento_parar.is_set():
+                    return resolvidas
+                num = nota["numero_nota"]
+                origem = nota["origem_contato"]
+                id_unico = nota["id_unico"]
 
-                if zap_inst is not None:
-                    chat_reacao = nota.get("chat_origem") or origem
-                    msg_citada = "✅ Essa nota já teve os itens cadastrados e foi lançada no sistema."
-                    remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
-                    msg_direta = (
-                        f"✅ A *NF {num}*{remetente_info}, que aguardava cadastro de itens, "
-                        f"já foi lançada no sistema!"
-                    )
-                    try:
-                        zap_inst.responder_mensagem_nota(
-                            num,
-                            msg_citada,
-                            origem_contato=chat_reacao,
-                            mensagem_fallback=msg_direta,
-                            max_rolagens=4,
-                        )
-                    except Exception as err_resp:
-                        print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
+                ja_importada = erp_inst.verificar_nota_ja_importada(num)
+                if ja_importada is True:
+                    atualizar_status_nota(id_unico, "lancado", None)
+                    remover_nota_do_relatorio(arquivo_csv, num)
+                    registrar_nota_lancada(num, origem, desc_lancada)
+                    print(f"[Painel] ✅ NF {num} encontrada em Importadas! Removida de '{rotulo}' e marcada como Lançada.")
+                    resolvidas += 1
+                    self.after(0, self._atualizar_metricas)
+
+                    if zap_inst is not None:
+                        chat_reacao = nota.get("chat_origem") or origem
+                        remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
+                        msg_direta = f"✅ A *NF {num}*{remetente_info}, {desc_direta}, já foi lançada no sistema!"
+                        try:
+                            zap_inst.responder_mensagem_nota(
+                                num,
+                                msg_citada,
+                                origem_contato=chat_reacao,
+                                mensagem_fallback=msg_direta,
+                                max_rolagens=4,
+                            )
+                        except Exception as err_resp:
+                            print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
 
         return resolvidas
 
     def _conferir_sem_cadastro_manual(self):
         if self.esta_executando:
             return
-        notas_sem_cad = obter_notas_por_status("produto_sem_cadastro")
-        if not notas_sem_cad:
+        total_aguardando = (
+            len(obter_notas_por_status("produto_sem_cadastro"))
+            + len(obter_notas_por_status("medicamento_controlado"))
+        )
+        if total_aguardando == 0:
             messagebox.showinfo(
-                "Conferir s/ Cadastro",
-                "Não há notas em 's/ Cadastro' para conferir no momento.",
+                "Conferir Pendentes Manuais",
+                "Não há notas em 's/ Cadastro' ou 'Controlados' para conferir no momento.",
             )
             return
 
@@ -769,18 +789,21 @@ class App(tk.Tk):
             with ERPLancador(headless=headless, url=url, usuario=user, senha=senha) as erp_inst:
                 if erp_inst.login_e_navegar_para_entrada():
                     resolvidas = self._conciliar_notas_sem_cadastro(erp_inst)
-            restantes = len(obter_notas_por_status("produto_sem_cadastro"))
+            restantes = (
+                len(obter_notas_por_status("produto_sem_cadastro"))
+                + len(obter_notas_por_status("medicamento_controlado"))
+            )
             self.after(
                 0,
                 lambda: messagebox.showinfo(
                     "Conferência Concluída",
                     f"Conferência finalizada!\n\n"
-                    f"• Já lançadas e removidas de s/ Cadastro: {resolvidas}\n"
+                    f"• Já lançadas e removidas das pendências: {resolvidas}\n"
                     f"• Ainda aguardando lançamento no ERP: {restantes}",
                 ),
             )
 
-        self._iniciar_tarefa(tarefa_conferir, f"Conferindo {len(notas_sem_cad)} nota(s) s/ Cadastro...")
+        self._iniciar_tarefa(tarefa_conferir, f"Conferindo {total_aguardando} nota(s) pendente(s)...")
 
     def _zerar_checkpoint(self):
         confirmar = messagebox.askyesno(
@@ -1220,6 +1243,11 @@ class App(tk.Tk):
                     num_alerta,
                     f"⚠️ *Alerta Lançador de Notas*\nA *NF {num}* possui produtos pendentes de cadastro no ERP!\nOrigem: {origem}",
                 )
+            elif st == "medicamento_controlado":
+                zap.enviar_alerta(
+                    num_alerta,
+                    f"💊 *Alerta Medicamento Controlado*\nA *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\nOrigem: {origem}",
+                )
             elif st == "nota_inexistente":
                 zap.enviar_alerta(
                     num_alerta,
@@ -1253,6 +1281,7 @@ class App(tk.Tk):
             return exibidos
 
         sem_cad = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("produto_sem_cadastro")))
+        controlados = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("medicamento_controlado")))
         erros = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("erro")))
         inexistentes = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("nota_inexistente")))
         duplicadas = [d["numero"] for d in listar_resumo_relatorio("duplicidades.csv")]
@@ -1266,6 +1295,8 @@ class App(tk.Tk):
         secoes = []
         if sem_cad:
             secoes.append(f"⚠️ *Pendentes s/ Cadastro ({len(sem_cad)}):*\n   NFs: {_fmt_lista(sem_cad)}")
+        if controlados:
+            secoes.append(f"💊 *Controlados / Manual ({len(controlados)}):*\n   NFs: {_fmt_lista(controlados)}")
         if erros:
             secoes.append(f"❌ *Outros Erros ({len(erros)}):*\n   NFs: {_fmt_lista(erros)}")
         if inexistentes:
@@ -1315,6 +1346,7 @@ class App(tk.Tk):
             )
             self.card_duplicadas.config(text=str(tot_duplicadas))
             self.card_sem_cadastro.config(text=str(stats.get("produto_sem_cadastro", 0)))
+            self.card_controlados.config(text=str(stats.get("medicamento_controlado", 0)))
             self.card_inexistentes.config(text=str(stats.get("nota_inexistente", 0)))
             self.card_erros.config(text=str(stats.get("erro", 0)))
 

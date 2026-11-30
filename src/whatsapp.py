@@ -28,6 +28,10 @@ MENSAGENS_RESPOSTA_GRUPO: Dict[str, str] = {
         "digitado corretamente (se estiver certo, basta aguardar e enviar novamente mais tarde)."
     ),
     "duplicada_erp": "🔁 Essa nota já foi lançada antes no sistema.",
+    "medicamento_controlado": (
+        "💊 Essa nota contém medicamento controlado/antimicrobiano com pendência de "
+        "MS/Lote e foi abortada — precisa ser lançada manualmente."
+    ),
 }
 
 
@@ -422,6 +426,16 @@ class WhatsAppMonitor:
             "teve os itens cadastrados e foi lancada",
             "que aguardava cadastro de itens, já foi lançada",
             "que aguardava cadastro de itens, ja foi lancada",
+            "alerta medicamento controlado",
+            "medicamento controlado/antimicrobiano",
+            "contém medicamento controlado",
+            "contem medicamento controlado",
+            "precisa ser lançada manualmente",
+            "precisa ser lancada manualmente",
+            "aguardava lançamento manual",
+            "aguardava lancamento manual",
+            "medicamento controlado) já foi lançada",
+            "medicamento controlado) ja foi lancada",
         )
         return any(assinatura in texto_low for assinatura in assinaturas_alerta)
 
