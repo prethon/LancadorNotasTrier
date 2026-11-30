@@ -222,35 +222,75 @@ class WhatsAppMonitor:
             return digitos_atual[-8:] == digitos_dest[-8:]
         return False
 
+    def _clicar_e_confirmar_linha_chat(self, alvo_clique, termo_validacao: str) -> bool:
+        """Clica no item da lista lateral e só retorna True se o painel #main realmente abrir o destino."""
+        try:
+            alvo_clique.scroll_into_view_if_needed()
+            alvo_clique.click(timeout=5000)
+            time.sleep(1.2)
+            chat_pos = self._obter_chat_aberto_atual() or ""
+            return self._chat_corresponde_destino(chat_pos, termo_validacao)
+        except Exception:
+            return False
+
     def _clicar_chat_visivel_na_lista(self, termo: str) -> bool:
-        """Procura o chat em toda a lista lateral (#pane-side) e clica diretamente nele."""
+        """Procura o chat pelo título principal de cada linha no #pane-side e confirma a abertura no #main."""
         termo_limpo = termo.strip()
         if not termo_limpo:
             return False
 
+        termo_low = termo_limpo.lower()
+        digitos_termo = re.sub(r"\D", "", termo_limpo)
+
         try:
-            # 1. Correspondência exata em toda a lista (sem limite de 30 itens)
+            linhas = self.page.locator(
+                "#pane-side div[role='row'], #pane-side div[role='listitem'], "
+                "#pane-side div[data-testid='cell-frame-container']"
+            )
+            qtd_linhas = linhas.count()
+            if qtd_linhas > 0:
+                indices_exatos = []
+                indices_parciais = []
+                indices_digitos = []
+
+                for i in range(qtd_linhas):
+                    try:
+                        linha = linhas.nth(i)
+                        # Apenas o PRIMEIRO span[title] / cell-frame-title da linha (título do chat; ignora prévia da última mensagem)
+                        titulo_el = linha.locator("[data-testid='cell-frame-title'] span[title], span[title]").first
+                        if titulo_el.count() == 0:
+                            continue
+                        nome = (titulo_el.get_attribute("title") or titulo_el.inner_text() or "").strip()
+                        if not nome:
+                            continue
+                        nome_low = nome.lower()
+                        if nome_low == termo_low:
+                            indices_exatos.append(i)
+                        elif termo_low in nome_low:
+                            indices_parciais.append(i)
+                        elif len(digitos_termo) >= 8:
+                            digitos_nome = re.sub(r"\D", "", nome)
+                            if len(digitos_nome) >= 8 and digitos_nome[-8:] == digitos_termo[-8:]:
+                                indices_digitos.append(i)
+                    except Exception:
+                        continue
+
+                for idx in indices_exatos + indices_parciais + indices_digitos:
+                    if self._clicar_e_confirmar_linha_chat(linhas.nth(idx), termo_limpo):
+                        return True
+                return False
+
+            # Fallback caso o DOM do WhatsApp não exponha contêineres de linha padrão
             exato = self.page.locator("#pane-side span[title]").filter(
                 has_text=re.compile(rf"^{re.escape(termo_limpo)}$", re.IGNORECASE)
             )
-            if exato.count() > 0:
-                alvo = exato.first
-                alvo.scroll_into_view_if_needed()
-                alvo.click(timeout=5000)
-                time.sleep(1.2)
+            if exato.count() > 0 and self._clicar_e_confirmar_linha_chat(exato.first, termo_limpo):
                 return True
 
-            # 2. Correspondência parcial (mesmo mecanismo do Multi-Lojas)
             parcial = self.page.locator("#pane-side span[title]").filter(has_text=termo_limpo)
-            if parcial.count() > 0:
-                alvo = parcial.first
-                alvo.scroll_into_view_if_needed()
-                alvo.click(timeout=5000)
-                time.sleep(1.2)
+            if parcial.count() > 0 and self._clicar_e_confirmar_linha_chat(parcial.first, termo_limpo):
                 return True
 
-            # 3. Se for telefone, procura pelos últimos 8 dígitos em toda a lista
-            digitos_termo = re.sub(r"\D", "", termo_limpo)
             if len(digitos_termo) >= 8:
                 titulos = self.page.locator("#pane-side span[title]")
                 for i in range(titulos.count()):
@@ -258,10 +298,8 @@ class WhatsAppMonitor:
                     nome = (el.get_attribute("title") or el.inner_text() or "").strip()
                     digitos_nome = re.sub(r"\D", "", nome)
                     if len(digitos_nome) >= 8 and digitos_nome[-8:] == digitos_termo[-8:]:
-                        el.scroll_into_view_if_needed()
-                        el.click(timeout=5000)
-                        time.sleep(1.2)
-                        return True
+                        if self._clicar_e_confirmar_linha_chat(el, termo_limpo):
+                            return True
         except Exception as e:
             print(f"[WhatsApp] Aviso ao clicar no chat '{termo_limpo}' na lista lateral: {e}")
         return False
@@ -278,7 +316,7 @@ class WhatsAppMonitor:
             pass
 
     def _clicar_resultado_busca_por_digitos(self, digitos_termo: str) -> bool:
-        """Clica em uma linha de resultado cujo título ou subtítulo de telefone contenha os últimos 8 dígitos (ignora snippets de mensagens)."""
+        """Clica em uma linha de resultado cujo título principal contenha os últimos 8 dígitos e confirma troca no #main."""
         if len(digitos_termo) < 8:
             return False
         ultimos8 = digitos_termo[-8:]
@@ -291,17 +329,19 @@ class WhatsAppMonitor:
             for idx in range(min(linhas.count(), 12)):
                 linha = linhas.nth(idx)
                 try:
-                    # Verifica apenas cabeçalho/título/telefone da linha (nunca a prévia de texto da mensagem)
+                    # Verifica apenas o primeiro título da linha (nunca remetente/prévia da última mensagem)
                     cabecalho = linha.evaluate("""el => {
-                        const titulos = Array.from(el.querySelectorAll('span[title], [data-testid=\"cell-frame-title\"]'));
-                        return titulos.map(t => t.getAttribute('title') || t.textContent || '').join(' ');
+                        const t = el.querySelector('[data-testid=\"cell-frame-title\"] span[title], span[title], [data-testid=\"cell-frame-title\"]');
+                        return t ? (t.getAttribute('title') || t.textContent || '') : '';
                     }""") or ""
                     cab_digits = re.sub(r"\D", "", cabecalho)
-                    if ultimos8 in cabecalho or ultimos8_hifen in cabecalho or ultimos8 in cab_digits:
-                        linha.scroll_into_view_if_needed()
-                        linha.click(timeout=5000)
-                        time.sleep(1.2)
-                        return True
+                    if (
+                        ultimos8 in cabecalho
+                        or ultimos8_hifen in cabecalho
+                        or (len(cab_digits) >= 8 and cab_digits[-8:] == ultimos8)
+                    ):
+                        if self._clicar_e_confirmar_linha_chat(linha, digitos_termo):
+                            return True
                 except Exception:
                     continue
         except Exception:
