@@ -28,6 +28,8 @@ load_dotenv(BASE_DIR / ".env")
 MODO_TESTE = os.getenv("MODO_TESTE", "true").strip().lower() in ("true", "1", "yes", "sim")
 LIMITE_NOTAS_POR_EXECUCAO = int(os.getenv("LIMITE_NOTAS_POR_EXECUCAO", "1"))
 INTERVALO_MONITORAMENTO_SEGUNDOS = int(os.getenv("INTERVALO_MONITORAMENTO_SEGUNDOS", "10"))
+INTERVALO_CONCILIACAO_MINUTOS = max(0, int(os.getenv("INTERVALO_CONCILIACAO_MINUTOS", "30") or "30"))
+INTERVALO_RELATORIO_MINUTOS = max(0, int(os.getenv("INTERVALO_RELATORIO_MINUTOS", "60") or "60"))
 
 # Configurações do WhatsApp Web
 WHATSAPP_CHAT_ALVO = os.getenv("WHATSAPP_CHAT_ALVO", "").strip()

@@ -17,6 +17,8 @@ from src.config import (
     MODO_TESTE,
     LIMITE_NOTAS_POR_EXECUCAO,
     INTERVALO_MONITORAMENTO_SEGUNDOS,
+    INTERVALO_CONCILIACAO_MINUTOS,
+    INTERVALO_RELATORIO_MINUTOS,
     ERP_URL,
     ERP_USUARIO,
     ERP_SENHA,
@@ -110,6 +112,89 @@ class RedirecionadorTexto:
                 self._gravar_em_disco("\n")
 
 
+class ToolTip:
+    """Exibe balão explicativo ao passar o mouse sobre botões, campos ou cartões."""
+
+    def __init__(self, widget: tk.Misc, texto: str, atraso_ms: int = 350):
+        self.widget = widget
+        self.texto = texto
+        self.atraso_ms = atraso_ms
+        self._after_id: Optional[str] = None
+        self._janela: Optional[tk.Toplevel] = None
+
+        widget.bind("<Enter>", self._agendar, add="+")
+        widget.bind("<Leave>", self._ocultar, add="+")
+        widget.bind("<ButtonPress>", self._ocultar, add="+")
+        widget.bind("<FocusOut>", self._ocultar, add="+")
+        widget.bind("<Destroy>", self._ocultar, add="+")
+
+    def _agendar(self, _evento=None) -> None:
+        self._cancelar_agendamento()
+        if not self.texto:
+            return
+        self._after_id = self.widget.after(self.atraso_ms, self._exibir)
+
+    def _cancelar_agendamento(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _exibir(self) -> None:
+        if self._janela is not None or not self.texto:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            try:
+                tw.wm_attributes("-topmost", True)
+            except Exception:
+                pass
+
+            lbl = tk.Label(
+                tw,
+                text=self.texto,
+                justify=tk.LEFT,
+                background="#212529",
+                foreground="#f8f9fa",
+                relief=tk.SOLID,
+                borderwidth=1,
+                padx=8,
+                pady=5,
+                font=("Arial", 9),
+                wraplength=330,
+            )
+            lbl.pack()
+            tw.update_idletasks()
+
+            larg_tela = tw.winfo_screenwidth()
+            alt_tela = tw.winfo_screenheight()
+            larg_tw = tw.winfo_reqwidth()
+            alt_tw = tw.winfo_reqheight()
+            if x + larg_tw > larg_tela - 10:
+                x = max(10, larg_tela - larg_tw - 10)
+            if y + alt_tw > alt_tela - 10:
+                y = max(10, self.widget.winfo_rooty() - alt_tw - 6)
+
+            tw.wm_geometry(f"+{x}+{y}")
+            self._janela = tw
+        except Exception:
+            self._janela = None
+
+    def _ocultar(self, _evento=None) -> None:
+        self._cancelar_agendamento()
+        if self._janela is not None:
+            try:
+                self._janela.destroy()
+            except Exception:
+                pass
+            self._janela = None
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -148,6 +233,18 @@ class App(tk.Tk):
         self.var_modo_teste = tk.BooleanVar(value=MODO_TESTE)
         self.var_limite_notas = tk.IntVar(value=LIMITE_NOTAS_POR_EXECUCAO)
         self.var_intervalo = tk.IntVar(value=INTERVALO_MONITORAMENTO_SEGUNDOS)
+        self._intervalo_conciliacao_cache = INTERVALO_CONCILIACAO_MINUTOS
+        self._intervalo_relatorio_cache = INTERVALO_RELATORIO_MINUTOS
+        self.var_intervalo_conciliacao = tk.IntVar(value=INTERVALO_CONCILIACAO_MINUTOS)
+        self.var_intervalo_relatorio = tk.IntVar(value=INTERVALO_RELATORIO_MINUTOS)
+        self.var_intervalo_conciliacao.trace_add(
+            "write",
+            lambda *_: self._atualizar_cache_int("_intervalo_conciliacao_cache", self.var_intervalo_conciliacao),
+        )
+        self.var_intervalo_relatorio.trace_add(
+            "write",
+            lambda *_: self._atualizar_cache_int("_intervalo_relatorio_cache", self.var_intervalo_relatorio),
+        )
 
         # Informações de Versão e Auto-Update
         self.info_versao = obter_versao_local()
@@ -165,8 +262,12 @@ class App(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._ao_fechar)
 
+    def _tip(self, widget: tk.Misc, texto: str) -> None:
+        """Associa um balão explicativo (tooltip) ao widget informado."""
+        ToolTip(widget, texto)
+
     def _construir_interface(self):
-        # 1. Barra de Status Superior
+        # 1. Barra de Status Superior (sempre visível)
         frame_status = ttk.Frame(self, padding=(15, 8))
         frame_status.pack(fill=tk.X)
 
@@ -176,7 +277,7 @@ class App(tk.Tk):
         self.lbl_status_texto = ttk.Label(
             frame_status,
             text="Automação Parada",
-            font=("Arial", 12, "bold")
+            font=("Arial", 12, "bold"),
         )
         self.lbl_status_texto.pack(side=tk.LEFT)
 
@@ -189,13 +290,16 @@ class App(tk.Tk):
         )
         self.lbl_status_zap.pack(side=tk.LEFT, padx=(12, 0))
 
-        # Botão de Auto-Update e Selo de Versão no Topo Direito
         self.btn_atualizar = ttk.Button(
             frame_status,
             text="🔄 Verificar Atualizações",
             command=self._checar_atualizacoes_gui,
         )
         self.btn_atualizar.pack(side=tk.RIGHT)
+        self._tip(
+            self.btn_atualizar,
+            "Verifica no GitHub se existe versão mais nova e aplica mantendo banco, .env e relatórios.",
+        )
 
         self.lbl_versao = tk.Label(
             frame_status,
@@ -208,221 +312,181 @@ class App(tk.Tk):
             relief=tk.GROOVE,
         )
         self.lbl_versao.pack(side=tk.RIGHT, padx=(0, 10))
+        self._tip(self.lbl_versao, "Versão atual instalada neste computador.")
 
-        # 2. Configurações da Central ERP & Acesso & Alertas WhatsApp
-        frame_erp = ttk.LabelFrame(self, text=" ⚙️ Central ERP, Acesso & Notificações ", padding=6)
-        frame_erp.pack(fill=tk.X, padx=15, pady=(0, 4))
+        # 2. Abas principais: Operação (uso diário) e Configurações & Avançado
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 10))
+        self.notebook = notebook
 
-        # Linha 1: Link do ERP
-        frame_url = ttk.Frame(frame_erp)
-        frame_url.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(frame_url, text="Link do ERP:", width=15).pack(side=tk.LEFT)
-        ent_url = ttk.Entry(frame_url, textvariable=self.var_erp_url, font=("Menlo", 9))
-        ent_url.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        aba_operacao = ttk.Frame(notebook, padding=(8, 8))
+        aba_config = ttk.Frame(notebook, padding=(10, 10))
+        notebook.add(aba_operacao, text=" 📊 Operação ")
+        notebook.add(aba_config, text=" ⚙️ Configurações & Avançado ")
 
-        # Linha 2: Usuário, Senha e WhatsApp de Alertas
-        frame_cred = ttk.Frame(frame_erp)
-        frame_cred.pack(fill=tk.X)
+        # ================= ABA 1: OPERAÇÃO =================
+        frame_ctrl = ttk.LabelFrame(aba_operacao, text=" Controle & Teste Rápido ", padding=8)
+        frame_ctrl.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(frame_cred, text="Usuário ERP:", width=15).pack(side=tk.LEFT)
-        ent_user = ttk.Entry(frame_cred, textvariable=self.var_erp_usuario, width=10)
-        ent_user.pack(side=tk.LEFT, padx=(0, 8))
-
-        ttk.Label(frame_cred, text="Senha:").pack(side=tk.LEFT, padx=(0, 4))
-        self.ent_pass = ttk.Entry(frame_cred, textvariable=self.var_erp_senha, width=10, show="*")
-        self.ent_pass.pack(side=tk.LEFT, padx=(0, 4))
-
-        self.btn_ver_senha = ttk.Button(
-            frame_cred,
-            text="👁",
-            width=3,
-            command=self._alternar_visibilidade_senha
-        )
-        self.btn_ver_senha.pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Label(frame_cred, text="📱 WhatsApp p/ Alertas:").pack(side=tk.LEFT, padx=(0, 4))
-        ent_zap_alerta = ttk.Entry(frame_cred, textvariable=self.var_whatsapp_alerta, width=16, font=("Menlo", 9))
-        ent_zap_alerta.pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Label(frame_cred, text="(Ex: 5511999998888 ou Nome Contato)", font=("Arial", 8, "italic"), foreground="#666").pack(side=tk.LEFT)
-
-        # Linha 3: Grupo Exclusivo e Grupos/Chats ignorados na leitura do WhatsApp
-        frame_ignorar = ttk.Frame(frame_erp)
-        frame_ignorar.pack(fill=tk.X, pady=(4, 0))
-        ttk.Label(frame_ignorar, text="👥 Grupo Exclusivo:", width=15).pack(side=tk.LEFT)
-        ent_zap_grupo = ttk.Entry(frame_ignorar, textvariable=self.var_whatsapp_chat, width=22, font=("Menlo", 9))
-        ent_zap_grupo.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Label(frame_ignorar, text="(Vazio = todas conversas)", font=("Arial", 8, "italic"), foreground="#666").pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Label(frame_ignorar, text="🚫 Ignorar Grupos:").pack(side=tk.LEFT, padx=(0, 4))
-        ent_zap_ignorar = ttk.Entry(frame_ignorar, textvariable=self.var_whatsapp_ignorar, font=("Menlo", 9))
-        ent_zap_ignorar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Label(frame_ignorar, text="(Vírgula)", font=("Arial", 8, "italic"), foreground="#666").pack(side=tk.LEFT)
-
-        # Salvar automaticamente ao sair de qualquer campo de credencial/configuração
-        for widget in (ent_url, ent_user, self.ent_pass, ent_zap_alerta, ent_zap_grupo, ent_zap_ignorar):
-            widget.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
-
-        # 3. Controles de Execução Geral & Teste de Nota
-        frame_controles = ttk.LabelFrame(self, text=" Controles de Execução & Teste ", padding=6)
-        frame_controles.pack(fill=tk.X, padx=15, pady=(0, 4))
-
-        frame_botoes = ttk.Frame(frame_controles)
-        frame_botoes.pack(fill=tk.X, pady=(0, 4))
+        frame_ctrl_linha = ttk.Frame(frame_ctrl)
+        frame_ctrl_linha.pack(fill=tk.X)
 
         self.btn_iniciar = tk.Button(
-            frame_botoes,
+            frame_ctrl_linha,
             text="▶ Iniciar Contínuo",
             bg="#28a745",
             fg="white",
             font=("Arial", 10, "bold"),
-            padx=8,
+            padx=10,
             pady=3,
             command=self._iniciar_continuo,
         )
         self.btn_iniciar.pack(side=tk.LEFT, padx=(0, 6))
+        self._tip(
+            self.btn_iniciar,
+            "Inicia o monitoramento contínuo: lê novas notas no WhatsApp e lança automaticamente no ERP.",
+        )
 
         self.btn_parar = tk.Button(
-            frame_botoes,
+            frame_ctrl_linha,
             text="⏹ Parar",
             bg="#dc3545",
             fg="white",
             font=("Arial", 10, "bold"),
-            padx=8,
+            padx=10,
             pady=3,
             state=tk.DISABLED,
             command=self._parar,
         )
-        self.btn_parar.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.btn_ciclo_unico = ttk.Button(
-            frame_botoes,
-            text="Ciclo Único",
-            command=self._executar_ciclo_unico
+        self.btn_parar.pack(side=tk.LEFT, padx=(0, 12))
+        self._tip(
+            self.btn_parar,
+            "Solicita parada segura ao terminar a nota atual e gera backup automático ao encerrar.",
         )
-        self.btn_ciclo_unico.pack(side=tk.LEFT, padx=(0, 4))
-
-        self.btn_apenas_zap = ttk.Button(
-            frame_botoes,
-            text="Apenas WhatsApp",
-            command=self._executar_apenas_zap
-        )
-        self.btn_apenas_zap.pack(side=tk.LEFT, padx=(0, 4))
-
-        self.btn_apenas_erp = ttk.Button(
-            frame_botoes,
-            text="Apenas Lançar ERP",
-            command=self._executar_apenas_erp
-        )
-        self.btn_apenas_erp.pack(side=tk.LEFT, padx=(0, 10))
-
-        btn_zerar = ttk.Button(
-            frame_botoes,
-            text="🔄 Zerar Checkpoint",
-            command=self._zerar_checkpoint,
-        )
-        btn_zerar.pack(side=tk.RIGHT)
-
-        # Linha 2 de Controles: Opções + Teste Individual de Nota integrado
-        frame_opcoes = ttk.Frame(frame_controles)
-        frame_opcoes.pack(fill=tk.X)
 
         chk_teste = ttk.Checkbutton(
-            frame_opcoes,
-            text="Modo Teste (Navegador Visível)",
+            frame_ctrl_linha,
+            text="Navegador Visível",
             variable=self.var_modo_teste,
             command=self._salvar_configuracoes_interface,
         )
         chk_teste.pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Label(frame_opcoes, text="Limite:").pack(side=tk.LEFT, padx=(0, 2))
-        spn_limite = ttk.Spinbox(frame_opcoes, from_=1, to=100, width=4, textvariable=self.var_limite_notas)
-        spn_limite.pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Label(frame_opcoes, text="Intervalo (s):").pack(side=tk.LEFT, padx=(0, 2))
-        spn_intervalo = ttk.Spinbox(frame_opcoes, from_=5, to=300, width=4, textvariable=self.var_intervalo)
-        spn_intervalo.pack(side=tk.LEFT, padx=(0, 15))
-
-        # Divisor e Campo de Teste Integrado
-        ttk.Separator(frame_opcoes, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
-
-        ttk.Label(frame_opcoes, text="🧪 Testar NF:").pack(side=tk.LEFT, padx=(0, 4))
-        ent_nota_teste = ttk.Entry(frame_opcoes, textvariable=self.var_nota_teste, width=12, font=("Menlo", 9))
-        ent_nota_teste.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.btn_testar_nota = tk.Button(
-            frame_opcoes,
-            text="🧪 Testar",
-            bg="#007bff",
-            fg="white",
-            font=("Arial", 9, "bold"),
-            padx=6,
-            pady=1,
-            command=self._executar_teste_nota_manual,
+        self._tip(
+            chk_teste,
+            "Marcado: mostra as janelas do WhatsApp e ERP na tela.\nDesmarcado: roda oculto em segundo plano.",
         )
-        self.btn_testar_nota.pack(side=tk.LEFT)
 
+        ttk.Label(frame_ctrl_linha, text="Limite:").pack(side=tk.LEFT, padx=(0, 2))
+        spn_limite = ttk.Spinbox(frame_ctrl_linha, from_=1, to=100, width=4, textvariable=self.var_limite_notas)
+        spn_limite.pack(side=tk.LEFT, padx=(0, 10))
+        self._tip(spn_limite, "Máximo de notas lançadas por ciclo antes de rechecar o WhatsApp.")
+
+        ttk.Label(frame_ctrl_linha, text="Intervalo (s):").pack(side=tk.LEFT, padx=(0, 2))
+        spn_intervalo = ttk.Spinbox(frame_ctrl_linha, from_=5, to=300, width=4, textvariable=self.var_intervalo)
+        spn_intervalo.pack(side=tk.LEFT, padx=(0, 10))
+        self._tip(spn_intervalo, "Tempo de espera (em segundos) entre cada varredura do WhatsApp.")
+
+        # Lado direito: Teste individual + Reabrir NF
         self.btn_reabrir_nota = tk.Button(
-            frame_opcoes,
+            frame_ctrl_linha,
             text="♻️ Reabrir",
             bg="#6c757d",
             fg="white",
             font=("Arial", 9, "bold"),
-            padx=6,
-            pady=1,
+            padx=8,
+            pady=2,
             command=self._reabrir_nota_manual,
         )
-        self.btn_reabrir_nota.pack(side=tk.LEFT, padx=(4, 0))
+        self.btn_reabrir_nota.pack(side=tk.RIGHT)
+        self._tip(
+            self.btn_reabrir_nota,
+            "Recoloca a NF digitada ao lado na fila como Pendente (zera tentativas) para reprocessar no próximo ciclo.",
+        )
 
-        # 4. Painel de Métricas e Relatórios (Linha Única com 7 Cartões)
-        frame_metricas = ttk.LabelFrame(self, text=" Métricas em Tempo Real & Relatórios ", padding=6)
-        frame_metricas.pack(fill=tk.X, padx=15, pady=(0, 4))
-
-        frame_cards = ttk.Frame(frame_metricas)
-        frame_cards.pack(fill=tk.X, pady=(0, 4))
-
-        self.card_pendentes = self._criar_card(frame_cards, "Pendentes", "0", "#007bff")
-        self.card_lancadas = self._criar_card(frame_cards, "Lançadas", "0", "#28a745", arquivo_relatorio="notas_lancadas.csv")
-        self.card_duplicadas = self._criar_card(frame_cards, "Duplicadas", "0", "#fd7e14", arquivo_relatorio="duplicidades.csv")
-        self.card_sem_cadastro = self._criar_card(frame_cards, "s/ Cadastro", "0", "#6f42c1", arquivo_relatorio="produtos_sem_cadastro.csv")
-        self.card_controlados = self._criar_card(frame_cards, "💊 Controlados", "0", "#17a2b8", arquivo_relatorio="medicamentos_controlados.csv")
-        self.card_inexistentes = self._criar_card(frame_cards, "Inexistentes", "0", "#e83e8c", arquivo_relatorio="notas_inexistentes.csv")
-        self.card_erros = self._criar_card(frame_cards, "Outros Erros", "0", "#dc3545", arquivo_relatorio="outros_erros.csv")
-        self.card_sem_boleto = self._criar_card(frame_cards, "⚠️ s/ Boletos", "0", "#d39e00", arquivo_relatorio="notas_sem_boleto.csv")
-        self.card_boletos_div = self._criar_card(frame_cards, "💰 Boletos Div (>R$7)", "0", "#c82333", arquivo_relatorio="boletos_divergentes.csv")
-
-        # Botão de Limpeza Segura de Inconsistências
-        frame_acoes_limpeza = ttk.Frame(frame_metricas)
-        frame_acoes_limpeza.pack(fill=tk.X, pady=(2, 0))
-
-        btn_limpar_inconsistencias = tk.Button(
-            frame_acoes_limpeza,
-            text="🧹 Limpar Relatórios de Inconsistências",
-            bg="#f8f9fa",
-            fg="#dc3545",
-            font=("Arial", 8, "bold"),
-            relief=tk.GROOVE,
+        self.btn_testar_nota = tk.Button(
+            frame_ctrl_linha,
+            text="🧪 Testar",
+            bg="#007bff",
+            fg="white",
+            font=("Arial", 9, "bold"),
             padx=8,
             pady=2,
-            command=self._limpar_inconsistencias,
+            command=self._executar_teste_nota_manual,
         )
-        btn_limpar_inconsistencias.pack(side=tk.RIGHT)
+        self.btn_testar_nota.pack(side=tk.RIGHT, padx=(0, 4))
+        self._tip(
+            self.btn_testar_nota,
+            "Executa na hora um teste isolado de lançamento no ERP apenas para a NF digitada ao lado.",
+        )
 
-        btn_reprocessar_erros = tk.Button(
-            frame_acoes_limpeza,
-            text="🔄 Reprocessar Erros",
-            bg="#f8f9fa",
-            fg="#0d6efd",
-            font=("Arial", 8, "bold"),
-            relief=tk.GROOVE,
-            padx=8,
-            pady=2,
-            command=self._reprocessar_erros,
+        ent_nota_teste = ttk.Entry(frame_ctrl_linha, textvariable=self.var_nota_teste, width=11, font=("Menlo", 9))
+        ent_nota_teste.pack(side=tk.RIGHT, padx=(0, 6))
+        self._tip(ent_nota_teste, "Digite o número da nota fiscal para testar ou reabrir na fila.")
+        ttk.Label(frame_ctrl_linha, text="NF:").pack(side=tk.RIGHT, padx=(8, 4))
+
+        # Painel de Métricas (2 linhas limpas + cartões clicáveis para abrir CSV)
+        frame_metricas = ttk.LabelFrame(aba_operacao, text=" Métricas & Relatórios ", padding=8)
+        frame_metricas.pack(fill=tk.X, pady=(0, 6))
+
+        frame_cards_l1 = ttk.Frame(frame_metricas)
+        frame_cards_l1.pack(fill=tk.X, pady=(0, 4))
+
+        self.card_pendentes = self._criar_card(
+            frame_cards_l1, "Pendentes", "0", "#007bff",
+            dica="Notas na fila aguardando lançamento ou nova tentativa automática.",
         )
-        btn_reprocessar_erros.pack(side=tk.RIGHT, padx=(0, 6))
+        self.card_lancadas = self._criar_card(
+            frame_cards_l1, "Lançadas", "0", "#28a745",
+            arquivo_relatorio="notas_lancadas.csv",
+            dica="Notas importadas com sucesso no ERP.\nClique para abrir notas_lancadas.csv.",
+        )
+        self.card_duplicadas = self._criar_card(
+            frame_cards_l1, "Duplicadas", "0", "#fd7e14",
+            arquivo_relatorio="duplicidades.csv",
+            dica="Notas que já estavam lançadas no ERP (aba Importadas).\nClique para abrir duplicidades.csv.",
+        )
+        self.card_inexistentes = self._criar_card(
+            frame_cards_l1, "Inexistentes", "0", "#e83e8c",
+            arquivo_relatorio="notas_inexistentes.csv",
+            dica="Notas não localizadas no filtro do ERP após 2 tentativas.\nClique para abrir notas_inexistentes.csv.",
+        )
+        self.card_erros = self._criar_card(
+            frame_cards_l1, "Outros Erros", "0", "#dc3545",
+            arquivo_relatorio="outros_erros.csv",
+            dica="Falhas técnicas ou rejeições inesperadas após 3 tentativas.\nClique para abrir outros_erros.csv.",
+        )
+
+        frame_cards_l2 = ttk.Frame(frame_metricas)
+        frame_cards_l2.pack(fill=tk.X)
+
+        self.card_sem_cadastro = self._criar_card(
+            frame_cards_l2, "s/ Cadastro", "0", "#6f42c1",
+            arquivo_relatorio="produtos_sem_cadastro.csv",
+            dica="Notas com produto sem cadastro no ERP (recebem baixa automática após lançamento manual).\nClique para abrir produtos_sem_cadastro.csv.",
+        )
+        self.card_controlados = self._criar_card(
+            frame_cards_l2, "💊 Controlados", "0", "#17a2b8",
+            arquivo_relatorio="medicamentos_controlados.csv",
+            dica="Notas com medicamento controlado/MS pendente (abortadas para lançamento manual).\nClique para abrir medicamentos_controlados.csv.",
+        )
+        self.card_sem_boleto = self._criar_card(
+            frame_cards_l2, "⚠️ s/ Boletos", "0", "#d39e00",
+            arquivo_relatorio="notas_sem_boleto.csv",
+            dica="Notas lançadas cujo Contas a Pagar ficou sem duplicatas.\nClique para abrir notas_sem_boleto.csv.",
+        )
+        self.card_boletos_div = self._criar_card(
+            frame_cards_l2, "💰 Boletos Div (>R$7)", "0", "#c82333",
+            arquivo_relatorio="boletos_divergentes.csv",
+            dica="Notas em que o boleto veio R$ 7,00+ acima do valor da NF.\nClique para abrir boletos_divergentes.csv.",
+        )
+
+        # Coluna compacta de ações das métricas ao lado da 2ª fileira
+        frame_acoes_metricas = ttk.Frame(frame_cards_l2, padding=(6, 0, 0, 0))
+        frame_acoes_metricas.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.btn_conferir_sem_cad = tk.Button(
-            frame_acoes_limpeza,
-            text="🔍 Conferir s/ Cad. e Control.",
+            frame_acoes_metricas,
+            text="🔍 Conferir Pendentes Manuais",
             bg="#f8f9fa",
             fg="#6f42c1",
             font=("Arial", 8, "bold"),
@@ -431,33 +495,58 @@ class App(tk.Tk):
             pady=2,
             command=self._conferir_sem_cadastro_manual,
         )
-        self.btn_conferir_sem_cad.pack(side=tk.RIGHT, padx=(0, 6))
+        self.btn_conferir_sem_cad.pack(fill=tk.X, pady=(0, 2))
+        self._tip(
+            self.btn_conferir_sem_cad,
+            "Consulta no ERP (Importadas) se notas de 's/ Cadastro' ou 'Controlados' já foram lançadas manualmente e dá baixa automática.",
+        )
 
-        ttk.Label(
-            frame_acoes_limpeza,
-            text="* Preserva notas lançadas e pendentes mesmo com automação rodando.",
-            font=("Arial", 8, "italic"),
-            foreground="#666"
-        ).pack(side=tk.LEFT)
-        btn_limpar_inconsistencias.pack(side=tk.RIGHT)
+        frame_acoes_b2 = ttk.Frame(frame_acoes_metricas)
+        frame_acoes_b2.pack(fill=tk.X)
 
-        ttk.Label(
-            frame_acoes_limpeza,
-            text="* Pode ser acionado a qualquer momento, mesmo com a automação rodando.",
-            font=("Arial", 8, "italic"),
-            foreground="#666"
-        ).pack(side=tk.LEFT)
+        btn_reprocessar_erros = tk.Button(
+            frame_acoes_b2,
+            text="🔄 Reprocessar Erros",
+            bg="#f8f9fa",
+            fg="#0d6efd",
+            font=("Arial", 8, "bold"),
+            relief=tk.GROOVE,
+            padx=6,
+            pady=2,
+            command=self._reprocessar_erros,
+        )
+        btn_reprocessar_erros.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        self._tip(
+            btn_reprocessar_erros,
+            "Devolve todas as notas em 'Outros Erros' para a fila Pendente tentando lançar novamente.",
+        )
 
-        # 6. Área Dividida: Fila de Pendentes (Esquerda) e Logs de Execução (Direita)
-        frame_paineis = ttk.Frame(self, padding=(15, 6))
+        btn_limpar_inconsistencias = tk.Button(
+            frame_acoes_b2,
+            text="🧹 Limpar",
+            bg="#f8f9fa",
+            fg="#dc3545",
+            font=("Arial", 8, "bold"),
+            relief=tk.GROOVE,
+            padx=6,
+            pady=2,
+            command=self._limpar_inconsistencias,
+        )
+        btn_limpar_inconsistencias.pack(side=tk.LEFT, expand=True, fill=tk.X)
+        self._tip(
+            btn_limpar_inconsistencias,
+            "Zera Duplicadas, Inexistentes, Outros Erros e Boletos.\nPreserva Lançadas, Pendentes, s/ Cadastro e Controlados mesmo com o robô rodando.",
+        )
+
+        # Área Dividida: Fila de Pendentes (Esquerda) e Logs de Execução (Direita)
+        frame_paineis = ttk.Frame(aba_operacao)
         frame_paineis.pack(fill=tk.BOTH, expand=True)
 
-        # Painel da Esquerda: Fila de Pendentes
-        frame_fila = ttk.LabelFrame(frame_paineis, text=" 📋 Fila de Notas Pendentes (Apaga ao Lançar) ", padding=8)
+        frame_fila = ttk.LabelFrame(frame_paineis, text=" 📋 Fila de Notas Pendentes ", padding=8)
         frame_fila.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
 
         lbl_info_fila = ttk.Label(frame_fila, text="Total na fila: 0", font=("Arial", 9, "italic"))
-        lbl_info_fila.pack(side=tk.BOTTOM, anchor=tk.W, pady=(6, 2))
+        lbl_info_fila.pack(side=tk.BOTTOM, anchor=tk.W, pady=(6, 0))
         self.lbl_info_fila = lbl_info_fila
 
         self.list_pendentes = tk.Listbox(
@@ -469,19 +558,18 @@ class App(tk.Tk):
             selectforeground="#ffffff",
             relief=tk.FLAT,
             bd=1,
-            height=8,
+            height=10,
         )
         scrollbar_fila = ttk.Scrollbar(frame_fila, orient=tk.VERTICAL, command=self.list_pendentes.yview)
         self.list_pendentes.config(yscrollcommand=scrollbar_fila.set)
         scrollbar_fila.pack(side=tk.RIGHT, fill=tk.Y)
         self.list_pendentes.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Painel da Direita: Logs de Execução
-        frame_logs = ttk.LabelFrame(frame_paineis, text=" 📜 Terminal de Logs de Execução ", padding=8)
+        frame_logs = ttk.LabelFrame(frame_paineis, text=" 📜 Terminal de Logs ", padding=8)
         frame_logs.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
         frame_rodape_logs = ttk.Frame(frame_logs)
-        frame_rodape_logs.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 2))
+        frame_rodape_logs.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
 
         btn_abrir_relatorios = ttk.Button(
             frame_rodape_logs,
@@ -489,13 +577,15 @@ class App(tk.Tk):
             command=self._abrir_pasta_relatorios,
         )
         btn_abrir_relatorios.pack(side=tk.LEFT, padx=(0, 6))
+        self._tip(btn_abrir_relatorios, "Abre a pasta com todos os relatórios CSV e prints de erro.")
 
         btn_backup = ttk.Button(
             frame_rodape_logs,
-            text="💾 Fazer Backup Agora",
+            text="💾 Backup Agora",
             command=lambda: executar_backup(),
         )
         btn_backup.pack(side=tk.LEFT, padx=(0, 6))
+        self._tip(btn_backup, "Gera imediatamente um backup .zip do banco de dados e relatórios.")
 
         btn_limpar_logs = ttk.Button(
             frame_rodape_logs,
@@ -503,6 +593,7 @@ class App(tk.Tk):
             command=lambda: self.txt_logs.delete("1.0", tk.END),
         )
         btn_limpar_logs.pack(side=tk.RIGHT)
+        self._tip(btn_limpar_logs, "Limpa apenas o texto visível deste terminal (o log em disco continua salvo).")
 
         self.txt_logs = scrolledtext.ScrolledText(
             frame_logs,
@@ -511,9 +602,152 @@ class App(tk.Tk):
             fg="#dcdcdc",
             insertbackground="white",
             font=("Menlo", 9),
-            height=8,
+            height=10,
         )
         self.txt_logs.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        # ================= ABA 2: CONFIGURAÇÕES & AVANÇADO =================
+        frame_erp = ttk.LabelFrame(aba_config, text=" 🔗 Central ERP & Acesso ", padding=10)
+        frame_erp.pack(fill=tk.X, pady=(0, 10))
+
+        frame_url = ttk.Frame(frame_erp)
+        frame_url.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(frame_url, text="Link do ERP:", width=17).pack(side=tk.LEFT)
+        ent_url = ttk.Entry(frame_url, textvariable=self.var_erp_url, font=("Menlo", 9))
+        ent_url.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(ent_url, "Endereço completo da tela de login do ERP (SGFPOD).")
+
+        frame_cred = ttk.Frame(frame_erp)
+        frame_cred.pack(fill=tk.X)
+        ttk.Label(frame_cred, text="Usuário ERP:", width=17).pack(side=tk.LEFT)
+        ent_user = ttk.Entry(frame_cred, textvariable=self.var_erp_usuario, width=12)
+        ent_user.pack(side=tk.LEFT, padx=(0, 12))
+        self._tip(ent_user, "Código/usuário de acesso ao ERP.")
+
+        ttk.Label(frame_cred, text="Senha:").pack(side=tk.LEFT, padx=(0, 4))
+        self.ent_pass = ttk.Entry(frame_cred, textvariable=self.var_erp_senha, width=14, show="*")
+        self.ent_pass.pack(side=tk.LEFT, padx=(0, 4))
+        self._tip(self.ent_pass, "Senha do usuário no ERP (salva localmente no .env).")
+
+        self.btn_ver_senha = ttk.Button(
+            frame_cred,
+            text="👁",
+            width=3,
+            command=self._alternar_visibilidade_senha,
+        )
+        self.btn_ver_senha.pack(side=tk.LEFT)
+        self._tip(self.btn_ver_senha, "Mostra ou oculta a senha do ERP.")
+
+        frame_zap = ttk.LabelFrame(aba_config, text=" 📱 WhatsApp, Filtros & Notificações ", padding=10)
+        frame_zap.pack(fill=tk.X, pady=(0, 10))
+
+        frame_z1 = ttk.Frame(frame_zap)
+        frame_z1.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(frame_z1, text="WhatsApp Alertas:", width=17).pack(side=tk.LEFT)
+        ent_zap_alerta = ttk.Entry(frame_z1, textvariable=self.var_whatsapp_alerta, width=24, font=("Menlo", 9))
+        ent_zap_alerta.pack(side=tk.LEFT, padx=(0, 14))
+        self._tip(
+            ent_zap_alerta,
+            "Número com DDI+DDD (ex: 5599984152031) ou nome exato do contato que receberá alertas e o relatório periódico.",
+        )
+
+        ttk.Label(frame_z1, text="Grupo Exclusivo:").pack(side=tk.LEFT, padx=(0, 4))
+        ent_zap_grupo = ttk.Entry(frame_z1, textvariable=self.var_whatsapp_chat, font=("Menlo", 9))
+        ent_zap_grupo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(
+            ent_zap_grupo,
+            "Nome do grupo/chat específico para monitorar.\nDeixe vazio para ler todas as conversas com mensagens novas.",
+        )
+
+        frame_z2 = ttk.Frame(frame_zap)
+        frame_z2.pack(fill=tk.X)
+        ttk.Label(frame_z2, text="Ignorar Grupos:", width=17).pack(side=tk.LEFT)
+        ent_zap_ignorar = ttk.Entry(frame_z2, textvariable=self.var_whatsapp_ignorar, font=("Menlo", 9))
+        ent_zap_ignorar.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(
+            ent_zap_ignorar,
+            "Nomes ou partes de nomes separados por vírgula que o robô deve ignorar totalmente (ex: Diretoria, Faturamento).",
+        )
+
+        for widget in (ent_url, ent_user, self.ent_pass, ent_zap_alerta, ent_zap_grupo, ent_zap_ignorar):
+            widget.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
+
+        frame_temporizadores = ttk.LabelFrame(aba_config, text=" ⏱️ Temporizadores Automáticos (em tempo real) ", padding=10)
+        frame_temporizadores.pack(fill=tk.X, pady=(0, 10))
+
+        ttk.Label(frame_temporizadores, text="Conferir s/ Cadastro e Controlados (min):").pack(side=tk.LEFT, padx=(0, 6))
+        spn_conciliacao = ttk.Spinbox(
+            frame_temporizadores,
+            from_=0,
+            to=1440,
+            width=5,
+            textvariable=self.var_intervalo_conciliacao,
+            command=self._salvar_configuracoes_interface,
+        )
+        spn_conciliacao.pack(side=tk.LEFT, padx=(0, 20))
+        self._tip(
+            spn_conciliacao,
+            "Intervalo (em minutos) para checar no ERP se notas pendentes de cadastro ou controlados já foram lançadas.\nDigite 0 para desativar.",
+        )
+
+        ttk.Label(frame_temporizadores, text="Enviar Relatório WhatsApp (min):").pack(side=tk.LEFT, padx=(0, 6))
+        spn_relatorio = ttk.Spinbox(
+            frame_temporizadores,
+            from_=0,
+            to=1440,
+            width=5,
+            textvariable=self.var_intervalo_relatorio,
+            command=self._salvar_configuracoes_interface,
+        )
+        spn_relatorio.pack(side=tk.LEFT)
+        self._tip(
+            spn_relatorio,
+            "Intervalo (em minutos) para enviar o resumo consolidado de pendências no WhatsApp de Alertas.\nDigite 0 para desativar.",
+        )
+
+        for spn in (spn_limite, spn_intervalo, spn_conciliacao, spn_relatorio):
+            spn.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
+
+        frame_ferramentas = ttk.LabelFrame(aba_config, text=" 🛠️ Execução Manual & Manutenção ", padding=10)
+        frame_ferramentas.pack(fill=tk.X)
+
+        self.btn_ciclo_unico = ttk.Button(
+            frame_ferramentas,
+            text="Ciclo Único",
+            command=self._executar_ciclo_unico,
+        )
+        self.btn_ciclo_unico.pack(side=tk.LEFT, padx=(0, 8))
+        self._tip(
+            self.btn_ciclo_unico,
+            "Executa exatamente 1 rodada completa (WhatsApp -> ERP -> Confirmações) e para automaticamente.",
+        )
+
+        self.btn_apenas_zap = ttk.Button(
+            frame_ferramentas,
+            text="Apenas WhatsApp",
+            command=self._executar_apenas_zap,
+        )
+        self.btn_apenas_zap.pack(side=tk.LEFT, padx=(0, 8))
+        self._tip(self.btn_apenas_zap, "Lê as mensagens do WhatsApp e enfileira notas sem abrir o ERP.")
+
+        self.btn_apenas_erp = ttk.Button(
+            frame_ferramentas,
+            text="Apenas Lançar ERP",
+            command=self._executar_apenas_erp,
+        )
+        self.btn_apenas_erp.pack(side=tk.LEFT, padx=(0, 8))
+        self._tip(self.btn_apenas_erp, "Processa no ERP apenas as notas que já estão na fila local.")
+
+        btn_zerar = ttk.Button(
+            frame_ferramentas,
+            text="🔄 Zerar Checkpoint",
+            command=self._zerar_checkpoint,
+        )
+        btn_zerar.pack(side=tk.RIGHT)
+        self._tip(
+            btn_zerar,
+            "Redefine o marco zero do WhatsApp para agora, ignorando mensagens anteriores ao reiniciar.",
+        )
 
     def _checar_atualizacoes_gui(self):
         """Verifica se há novas versões no GitHub e aplica a atualização de forma segura."""
@@ -593,26 +827,48 @@ class App(tk.Tk):
             self.ent_pass.config(show="")
             self.mostrar_senha = True
 
-    def _criar_card(self, pai, titulo, valor_inicial, cor_destaque, arquivo_relatorio=None):
-        frame = tk.Frame(pai, relief=tk.GROOVE, bd=1, padx=4, pady=3, bg="#f8f9fa")
-        frame.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+    def _criar_card(self, pai, titulo, valor_inicial, cor_destaque, arquivo_relatorio=None, dica=None):
+        bg_padrao = "#f8f9fa"
+        bg_hover = "#e9ecef"
+        frame = tk.Frame(
+            pai,
+            relief=tk.GROOVE,
+            bd=1,
+            padx=6,
+            pady=4,
+            bg=bg_padrao,
+            cursor="hand2" if arquivo_relatorio else "",
+        )
+        frame.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=3)
 
-        lbl_tit = tk.Label(frame, text=titulo, font=("Arial", 8, "bold"), fg="#495057", bg="#f8f9fa")
+        titulo_exibido = f"{titulo} ↗" if arquivo_relatorio else titulo
+        lbl_tit = tk.Label(frame, text=titulo_exibido, font=("Arial", 8, "bold"), fg="#495057", bg=bg_padrao)
         lbl_tit.pack()
 
-        lbl_val = tk.Label(frame, text=valor_inicial, font=("Arial", 15, "bold"), fg=cor_destaque, bg="#f8f9fa")
+        lbl_val = tk.Label(frame, text=valor_inicial, font=("Arial", 15, "bold"), fg=cor_destaque, bg=bg_padrao)
         lbl_val.pack(pady=(1, 1))
 
         if arquivo_relatorio:
-            btn_ver = tk.Button(
-                frame,
-                text="Abrir CSV",
-                font=("Arial", 7),
-                padx=3,
-                pady=1,
-                command=lambda: self._abrir_arquivo_relatorio(arquivo_relatorio)
-            )
-            btn_ver.pack()
+            def _abrir(_e=None, arq=arquivo_relatorio):
+                self._abrir_arquivo_relatorio(arq)
+
+            def _entrar(_e=None):
+                for w in (frame, lbl_tit, lbl_val):
+                    w.config(bg=bg_hover)
+
+            def _sair(_e=None):
+                for w in (frame, lbl_tit, lbl_val):
+                    w.config(bg=bg_padrao)
+
+            for w in (frame, lbl_tit, lbl_val):
+                w.config(cursor="hand2")
+                w.bind("<Button-1>", _abrir, add="+")
+                w.bind("<Enter>", _entrar, add="+")
+                w.bind("<Leave>", _sair, add="+")
+
+        if dica:
+            for w in (frame, lbl_tit, lbl_val):
+                self._tip(w, dica)
 
         return lbl_val
 
@@ -971,10 +1227,17 @@ class App(tk.Tk):
 
         self._iniciar_tarefa(teste, f"Testando Lançamento da Nota {numero}...")
 
-    def _obter_int_seguro(self, var: tk.IntVar, padrao: int) -> int:
+    def _atualizar_cache_int(self, attr: str, var: tk.IntVar) -> None:
+        """Mantém cache thread-safe para Spinboxes lidos durante o loop contínuo."""
+        try:
+            setattr(self, attr, max(0, int(var.get())))
+        except (tk.TclError, ValueError, TypeError):
+            pass
+
+    def _obter_int_seguro(self, var: tk.IntVar, padrao: int, minimo: int = 1) -> int:
         try:
             val = int(var.get())
-            return max(1, val)
+            return max(minimo, val)
         except Exception:
             return padrao
 
@@ -989,8 +1252,13 @@ class App(tk.Tk):
         headless = not self.var_modo_teste.get()
 
         def loop_continuo():
+            min_conc = self._intervalo_conciliacao_cache
+            min_rel = self._intervalo_relatorio_cache
+            desc_conc = f"{min_conc} min" if min_conc > 0 else "Desativado"
+            desc_rel = f"{min_rel} min" if min_rel > 0 else "Desativado"
             print(f"[Painel] Iniciando monitoramento contínuo em tempo real...")
             print(f"[Painel] Central ERP: {url} | Intervalo: {intervalo}s | Navegador: {'Oculto' if headless else 'Visível'}")
+            print(f"[Painel] Temporizadores: Conferência = {desc_conc} | Relatório WhatsApp = {desc_rel}")
             if num_alerta:
                 print(f"[Painel] Notificações ativas para o WhatsApp: {num_alerta}")
 
@@ -1086,10 +1354,14 @@ class App(tk.Tk):
                                                     # Dispara alerta de inconsistência/boleto se configurado
                                                     self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
 
-                                            # Conferência de 's/ Cadastro' a cada 30 min e relatório horário de 1 em 1 hora
+                                            # Conferência automática e relatório periódico configuráveis (em minutos; 0 = desativado)
                                             agora_ts = time.time()
-                                            eh_hora_relatorio = (agora_ts - ultimo_relatorio_horario >= 3600)
-                                            if erp_pronto and (eh_hora_relatorio or (agora_ts - ultima_checagem_sem_cad >= 1800)):
+                                            conc_min = max(0, int(self._intervalo_conciliacao_cache))
+                                            rel_min = max(0, int(self._intervalo_relatorio_cache))
+                                            eh_hora_relatorio = (rel_min > 0) and (agora_ts - ultimo_relatorio_horario >= rel_min * 60)
+                                            eh_hora_conciliacao = (conc_min > 0) and (agora_ts - ultima_checagem_sem_cad >= conc_min * 60)
+
+                                            if erp_pronto and (eh_hora_conciliacao or (eh_hora_relatorio and conc_min > 0)):
                                                 self._conciliar_notas_sem_cadastro(erp, zap_inst=zap)
                                                 ultima_checagem_sem_cad = time.time()
 
@@ -1412,6 +1684,14 @@ class App(tk.Tk):
             try:
                 dados["INTERVALO_MONITORAMENTO_SEGUNDOS"] = str(self.var_intervalo.get())
             except tk.TclError:
+                pass
+            try:
+                dados["INTERVALO_CONCILIACAO_MINUTOS"] = str(max(0, int(self.var_intervalo_conciliacao.get())))
+            except (tk.TclError, ValueError):
+                pass
+            try:
+                dados["INTERVALO_RELATORIO_MINUTOS"] = str(max(0, int(self.var_intervalo_relatorio.get())))
+            except (tk.TclError, ValueError):
                 pass
             salvar_env(dados)
         except Exception as e:
