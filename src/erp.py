@@ -247,24 +247,31 @@ class ERPLancador:
         }
 
         texto_pagina = self.page.inner_text("body")
-        indicadores_cad0160 = [
-            "Lançamento Contas a Pagar",
-            "Cad_0160]",
-            "Total Duplicatas",
-            "Com Contas a Pagar",
-            "Sem Contas a Pagar",
-        ]
-        tela_financeira_aberta = any(k in texto_pagina for k in indicadores_cad0160)
-        if not tela_financeira_aberta and self.page.locator("iframe").count() > 0:
-            for idx_f in range(self.page.locator("iframe").count()):
-                try:
-                    txt_f = self.page.frame_locator("iframe").nth(idx_f).locator("body").inner_text(timeout=1500)
-                    if any(k in txt_f for k in indicadores_cad0160):
-                        tela_financeira_aberta = True
-                        break
-                except Exception:
-                    pass
 
+        def _texto_indica_cad0160(txt: str) -> bool:
+            txt_up = (txt or "").upper()
+            if "CAD_0160]" in txt_up:
+                return True
+            return (
+                "TOTAL DUPLICATAS" in txt_up
+                and ("COM CONTAS A PAGAR" in txt_up or "SEM CONTAS A PAGAR" in txt_up)
+            )
+
+        escopos_candidatos = []
+        qtd_iframes = self.page.locator("iframe").count()
+        for idx_f in range(qtd_iframes - 1, -1, -1):
+            try:
+                fr_loc = self.page.frame_locator("iframe").nth(idx_f)
+                txt_f = fr_loc.locator("body").inner_text(timeout=1500)
+                if _texto_indica_cad0160(txt_f):
+                    escopos_candidatos.append(fr_loc)
+            except Exception:
+                pass
+
+        if _texto_indica_cad0160(texto_pagina):
+            escopos_candidatos.append(self.page)
+
+        tela_financeira_aberta = len(escopos_candidatos) > 0
         if not tela_financeira_aberta:
             return resultado_financeiro
 
@@ -290,6 +297,11 @@ class ERPLancador:
             def _linha_parece_cad0160(textos: list) -> bool:
                 if len(textos) < 6:
                     return False
+                # Nunca confunde linha da grade de fundo do Rec_1020 com a tabela do Cad_0160
+                for c in textos:
+                    c_up = c.strip().upper()
+                    if c_up in ("NÃO IMPORTADA", "NAO IMPORTADA", "IMPORTADA", "DESPREZADA"):
+                        return False
                 idx_n = -1
                 for idx, t in enumerate(textos):
                     if _texto_contem_nota(t):
@@ -314,7 +326,7 @@ class ERPLancador:
                             if _linha_parece_cad0160(textos):
                                 return textos
 
-                # Fallback para grid com cabeçalho separado
+                # Fallback para grid com cabeçalho separado apenas dentro do escopo Cad_0160 validado
                 linhas = escopo.locator("table tr, div[role='row']")
                 for i in range(linhas.count() - 1, -1, -1):
                     txt = linhas.nth(i).inner_text()
@@ -324,17 +336,15 @@ class ERPLancador:
                             return textos
                 return []
 
-            # Faz até 10 tentativas (~8s extras) caso a linha esteja carregando via AJAX
+            # Faz até 10 tentativas (~8s extras) apenas nos escopos onde o Cad_0160 foi confirmado
             for tentativa in range(10):
-                celulas_textos = _buscar_no_escopo(self.page)
-                if not celulas_textos and self.page.locator("iframe").count() > 0:
-                    for idx_f in range(self.page.locator("iframe").count()):
-                        try:
-                            celulas_textos = _buscar_no_escopo(self.page.frame_locator("iframe").nth(idx_f))
-                            if celulas_textos:
-                                break
-                        except Exception:
-                            pass
+                for escopo in escopos_candidatos:
+                    try:
+                        celulas_textos = _buscar_no_escopo(escopo)
+                        if celulas_textos:
+                            break
+                    except Exception:
+                        pass
                 if celulas_textos:
                     break
                 if tentativa < 9:
@@ -530,9 +540,13 @@ class ERPLancador:
             # 4. Consultar em 'Não Importadas'
             print(f"[ERP] Consultando nota {numero_nota} no filtro 'Não Importadas'...")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
-            time.sleep(2)
+            time.sleep(1.5)
 
             btn_submit = self.page.get_by_role("button", name="Submit")
+            for _ in range(5):
+                if btn_submit.count() > 0:
+                    break
+                time.sleep(0.5)
             nota_encontrada_em_nao_importadas = (btn_submit.count() > 0)
 
             # Se vazia em 'Não Importadas', verifica em 'Importadas'
@@ -575,11 +589,14 @@ class ERPLancador:
             time.sleep(1)
 
             # 6. Importar [F2]
+            self.dialog_mensagem = None
             print("[ERP] Clicando em Importar [F2]...")
             self.page.get_by_role("button", name="Importar [F2]").first.click()
 
-            # Aguarda até 25s pelo carregamento completo do iframe interno (sai assim que renderizar conteúdo/botão)
+            # Aguarda até 25s pelo carregamento completo do iframe interno (ou interrompe se surgir alerta nativo)
             for _ in range(50):
+                if self.dialog_mensagem:
+                    break
                 qtd_iframes = self.page.locator("iframe").count()
                 if qtd_iframes > 0:
                     pronto = False
@@ -1008,15 +1025,6 @@ class ERPLancador:
             "NÃO ENCONTRADO NO CADASTRO DE PRODUTOS",
             "NAO ENCONTRADO NO CADASTRO DE PRODUTOS",
         )
-        indicadores_cad0160 = (
-            "LANÇAMENTO CONTAS A PAGAR",
-            "LANCAMENTO CONTAS A PAGAR",
-            "CAD_0160]",
-            "TOTAL DUPLICATAS",
-            "COM CONTAS A PAGAR",
-            "SEM CONTAS A PAGAR",
-        )
-
         estado = {
             "texto": "",
             "importacao_confirmada": False,
@@ -1031,7 +1039,13 @@ class ERPLancador:
                 re.search(r"NOTAS\s+IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
                 or re.search(r"TOTAL\s+(?:DE\s+)?(?:NOTAS\s+)?IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
             )
-            cad0160_detectado = any(ind in texto_completo for ind in indicadores_cad0160)
+            cad0160_detectado = (
+                "CAD_0160]" in texto_completo
+                or (
+                    "TOTAL DUPLICATAS" in texto_completo
+                    and ("COM CONTAS A PAGAR" in texto_completo or "SEM CONTAS A PAGAR" in texto_completo)
+                )
+            )
             resumo_rejeitou = bool(
                 re.search(r"NOTAS\s+N[ÃA]O\s+IMPORTADAS\s*:?\s*[1-9]\d*\b", texto_completo)
                 and re.search(r"NOTAS\s+IMPORTADAS\s*:?\s*0\b", texto_completo)
