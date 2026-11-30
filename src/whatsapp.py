@@ -472,12 +472,36 @@ class WhatsAppMonitor:
                 if msg_id in ids_processados_set or msg_id in novos_ids:
                     continue
 
-                # Tenta capturar apenas o texto puro da mensagem (evitando horário/status)
-                texto_elem = elemento.locator("span.selectable-text, span.copyable-text, span[dir='ltr']")
-                if texto_elem.count() > 0:
-                    texto = texto_elem.first.inner_text().strip()
-                else:
-                    texto = elemento.inner_text().strip()
+                # Checa primeiro o texto completo do balão para ignorar qualquer alerta/resposta do próprio robô
+                # (mesmo quando a resposta estiver citando o número original da nota no topo do balão)
+                try:
+                    texto_completo_balao = elemento.inner_text().strip()
+                except Exception:
+                    texto_completo_balao = ""
+
+                if texto_completo_balao and self._eh_mensagem_alerta_bot(texto_completo_balao):
+                    novos_ids.append(msg_id)
+                    continue
+
+                # Extrai apenas o texto real enviado (evitando ler a citação no topo do balão)
+                try:
+                    texto = elemento.evaluate("""el => {
+                        const spans = Array.from(el.querySelectorAll('span.selectable-text, span.copyable-text'));
+                        const semCitacao = spans.filter(s => !s.closest("[data-testid='quoted-message'], [aria-label*='Mensagem citada']"));
+                        if (semCitacao.length > 0) {
+                            return semCitacao.map(s => s.innerText).join('\\n').trim();
+                        }
+                        if (spans.length > 0) return spans[spans.length - 1].innerText.trim();
+                        const ltr = el.querySelectorAll("span[dir='ltr']");
+                        if (ltr.length > 0) return ltr[ltr.length - 1].innerText.trim();
+                        return (el.innerText || '').trim();
+                    }""")
+                except Exception:
+                    texto_elem = elemento.locator("span.selectable-text, span.copyable-text, span[dir='ltr']")
+                    if texto_elem.count() > 0:
+                        texto = texto_elem.last.inner_text().strip()
+                    else:
+                        texto = texto_completo_balao
 
                 if not texto:
                     continue
