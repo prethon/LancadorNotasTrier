@@ -728,10 +728,22 @@ class App(tk.Tk):
 
                 if zap_inst is not None:
                     chat_reacao = nota.get("chat_origem") or origem
+                    msg_citada = "✅ Essa nota já teve os itens cadastrados e foi lançada no sistema."
+                    remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
+                    msg_direta = (
+                        f"✅ A *NF {num}*{remetente_info}, que aguardava cadastro de itens, "
+                        f"já foi lançada no sistema!"
+                    )
                     try:
-                        zap_inst.reagir_mensagem_nota_lancada(num, origem_contato=chat_reacao)
-                    except Exception as err_reagir:
-                        print(f"[WhatsApp] Aviso ao reagir com 👍 na NF {num}: {err_reagir}")
+                        zap_inst.responder_mensagem_nota(
+                            num,
+                            msg_citada,
+                            origem_contato=chat_reacao,
+                            mensagem_fallback=msg_direta,
+                            max_rolagens=4,
+                        )
+                    except Exception as err_resp:
+                        print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
 
         return resolvidas
 

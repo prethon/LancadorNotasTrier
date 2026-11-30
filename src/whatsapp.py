@@ -418,6 +418,10 @@ class WhatsAppMonitor:
             "ainda nao chegou no sistema",
             "já foi lançada antes no sistema",
             "ja foi lancada antes no sistema",
+            "teve os itens cadastrados e foi lançada",
+            "teve os itens cadastrados e foi lancada",
+            "que aguardava cadastro de itens, já foi lançada",
+            "que aguardava cadastro de itens, ja foi lancada",
         )
         return any(assinatura in texto_low for assinatura in assinaturas_alerta)
 
@@ -836,10 +840,41 @@ class WhatsAppMonitor:
 
         return len(todas_novas_notas), todas_novas_notas
 
-    def _localizar_balao_nota(self, numero_nota: str, origem_contato: Optional[str] = None):
+    def _rolar_chat_para_baixo(self) -> None:
+        """Mantém o painel #main rolado para as mensagens mais recentes."""
+        try:
+            self.page.evaluate("""() => {
+                const app = document.querySelector('#main [role="application"]');
+                const scrollArea = app ? app.parentElement : document.querySelector('#main div.copyable-area');
+                if (scrollArea) scrollArea.scrollTop = scrollArea.scrollHeight;
+            }""")
+        except Exception:
+            pass
+
+    def _rolar_chat_para_cima(self) -> bool:
+        """Rola o painel #main uma tela para cima para carregar mensagens anteriores."""
+        try:
+            return bool(self.page.evaluate("""() => {
+                const app = document.querySelector('#main [role="application"]');
+                const scrollArea = app ? app.parentElement : document.querySelector('#main div.copyable-area');
+                if (!scrollArea || scrollArea.scrollTop <= 0) return false;
+                const passo = Math.max(400, (scrollArea.clientHeight || 600) * 0.85);
+                scrollArea.scrollTop = Math.max(0, scrollArea.scrollTop - passo);
+                return true;
+            }"""))
+        except Exception:
+            return False
+
+    def _localizar_balao_nota(
+        self,
+        numero_nota: str,
+        origem_contato: Optional[str] = None,
+        max_rolagens: int = 0,
+    ):
         """
         Abre a conversa de origem (se necessário) e retorna o balão mais recente da NF
         enviado pela loja/usuário, ignorando mensagens enviadas pelo próprio robô.
+        Se max_rolagens > 0 e não estiver visível na tela atual, rola para cima tentando localizar.
         """
         alvo_fixo = (self.chat_alvo or "").strip()
         destino_chat = alvo_fixo if alvo_fixo else origem_contato
@@ -853,39 +888,85 @@ class WhatsAppMonitor:
         num_sem_zero = num_limpo.lstrip("0") or num_limpo
         candidatos_num = [num_limpo] if num_sem_zero == num_limpo else [num_limpo, num_sem_zero]
 
-        for termo_nf in candidatos_num:
-            bolhas = self.page.locator(
-                f"#main div[data-id]:has-text('{termo_nf}'), "
-                f"#main div.message-in:has-text('{termo_nf}'), "
-                f"#main div.message-out:has-text('{termo_nf}')"
-            )
-            total = bolhas.count()
-            for idx in range(total - 1, -1, -1):
-                cand = bolhas.nth(idx)
-                try:
-                    txt = cand.inner_text()
-                except Exception:
-                    txt = ""
-                if txt and self._eh_mensagem_alerta_bot(txt):
-                    continue
-                return cand
+        def _buscar_visivel():
+            for termo_nf in candidatos_num:
+                bolhas = self.page.locator(
+                    f"#main div[data-id]:has-text('{termo_nf}'), "
+                    f"#main div.message-in:has-text('{termo_nf}'), "
+                    f"#main div.message-out:has-text('{termo_nf}')"
+                )
+                total = bolhas.count()
+                for idx in range(total - 1, -1, -1):
+                    cand = bolhas.nth(idx)
+                    try:
+                        txt = cand.inner_text()
+                    except Exception:
+                        txt = ""
+                    if txt and self._eh_mensagem_alerta_bot(txt):
+                        continue
+                    return cand
+            return None
+
+        encontrado = _buscar_visivel()
+        if encontrado is not None or max_rolagens <= 0:
+            return encontrado
+
+        for _ in range(max_rolagens):
+            if not self._rolar_chat_para_cima():
+                break
+            time.sleep(0.8)
+            encontrado = _buscar_visivel()
+            if encontrado is not None:
+                return encontrado
+
+        self._rolar_chat_para_baixo()
         return None
+
+    def _enviar_texto_chat_aberto(self, texto: str) -> bool:
+        """Digita e envia uma mensagem de texto diretamente no chat aberto (#main)."""
+        campo_msg = self.page.locator("div[contenteditable='true'][data-tab='10'], footer div[contenteditable='true']")
+        if campo_msg.count() > 0:
+            campo_msg.first.click(timeout=5000)
+            campo_msg.first.fill(texto.strip())
+            self.page.keyboard.press("Enter")
+            time.sleep(0.8)
+            self._rolar_chat_para_baixo()
+            return True
+        return False
 
     def responder_mensagem_nota(
         self,
         numero_nota: str,
         mensagem_resposta: str,
         origem_contato: Optional[str] = None,
+        mensagem_fallback: Optional[str] = None,
+        max_rolagens: int = 0,
     ) -> bool:
         """
-        Localiza a mensagem da nota no WhatsApp Web e envia uma resposta citando-a (Responder/Reply).
+        Localiza a mensagem da nota no WhatsApp Web (rolando até max_rolagens se necessário)
+        e envia resposta citando-a. Se não localizar e houver mensagem_fallback, envia aviso
+        direto no chat informando o número da nota.
         """
         if not mensagem_resposta or not mensagem_resposta.strip():
             return False
 
         try:
-            alvo = self._localizar_balao_nota(numero_nota, origem_contato=origem_contato)
+            alvo = self._localizar_balao_nota(
+                numero_nota,
+                origem_contato=origem_contato,
+                max_rolagens=max_rolagens,
+            )
             if alvo is None:
+                if mensagem_fallback and mensagem_fallback.strip():
+                    alvo_fixo = (self.chat_alvo or "").strip()
+                    destino_chat = alvo_fixo if alvo_fixo else origem_contato
+                    chat_atual = self._obter_chat_aberto_atual() or ""
+                    if destino_chat and destino_chat not in ("Chat_Ativo", "Loja_WhatsApp") and not self._chat_corresponde_destino(chat_atual, destino_chat):
+                        print(f"[WhatsApp] Aviso: chat '{destino_chat}' não confirmado para enviar fallback da NF {numero_nota}.")
+                        return False
+                    if self._enviar_texto_chat_aberto(mensagem_fallback):
+                        print(f"[WhatsApp] 💬 Mensagem da NF {numero_nota} estava antiga; aviso direto enviado no chat!")
+                        return True
                 print(f"[WhatsApp] Aviso: mensagem da NF {numero_nota} não encontrada para responder no chat.")
                 return False
 
@@ -948,19 +1029,19 @@ class WhatsAppMonitor:
                     pass
 
             if not abriu_resposta:
+                self._rolar_chat_para_baixo()
+                if mensagem_fallback and mensagem_fallback.strip() and self._enviar_texto_chat_aberto(mensagem_fallback):
+                    print(f"[WhatsApp] 💬 Aviso direto enviado para a NF {numero_nota}!")
+                    return True
                 print(f"[WhatsApp] Aviso: opção 'Responder' não apareceu para a NF {numero_nota}.")
                 return False
 
-            campo_msg = self.page.locator("div[contenteditable='true'][data-tab='10'], footer div[contenteditable='true']")
-            if campo_msg.count() > 0:
-                campo_msg.first.click(timeout=5000)
-                campo_msg.first.fill(mensagem_resposta.strip())
-                self.page.keyboard.press("Enter")
-                time.sleep(0.8)
+            if self._enviar_texto_chat_aberto(mensagem_resposta):
                 print(f"[WhatsApp] 💬 Resposta enviada na mensagem da NF {numero_nota}!")
                 return True
 
             self.page.keyboard.press("Escape")
+            self._rolar_chat_para_baixo()
             return False
         except Exception as err:
             print(f"[WhatsApp] Aviso ao responder à mensagem da NF {numero_nota}: {err}")
