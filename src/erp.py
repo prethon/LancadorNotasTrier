@@ -241,6 +241,7 @@ class ERPLancador:
         time.sleep(2)
         resultado_financeiro = {
             "tela_financeira_aberta": False,
+            "linha_nota_encontrada": False,
             "sem_boleto": False,
             "divergencia": False,
             "diferenca": 0.0,
@@ -353,6 +354,8 @@ class ERPLancador:
             if not celulas_textos:
                 print(f"[ERP - Financeiro] Aviso: tabela do Cad_0160 não exibiu os valores da NF {numero_nota} a tempo (ignorado para evitar falso 'sem boleto').")
                 return resultado_financeiro
+
+            resultado_financeiro["linha_nota_encontrada"] = True
 
             fornecedor = "Desconhecido"
             tot_nota_val = 0.0
@@ -537,15 +540,21 @@ class ERPLancador:
                     return {"status": "aguardando_retry", "mensagem": msg}
                 return self._marcar_nota_inexistente(id_unico, num_str, origem_contato, msg)
 
-            # 4. Consultar em 'Não Importadas'
+            # 4. Consultar em 'Não Importadas' e aguardar a grade atualizar para a nota filtrada
             print(f"[ERP] Consultando nota {numero_nota} no filtro 'Não Importadas'...")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
             time.sleep(1.5)
 
+            num_sem_zero = num_str.lstrip("0") or num_str
             btn_submit = self.page.get_by_role("button", name="Submit")
-            for _ in range(5):
-                if btn_submit.count() > 0:
-                    break
+            for _ in range(6):
+                qtd_sub = btn_submit.count()
+                if qtd_sub > 0:
+                    try:
+                        if self.page.locator(f"tr:has-text('{num_sem_zero}')").count() > 0 or qtd_sub == 1:
+                            break
+                    except Exception:
+                        break
                 time.sleep(0.5)
             nota_encontrada_em_nao_importadas = (btn_submit.count() > 0)
 
@@ -584,8 +593,15 @@ class ERPLancador:
 
             print(f"[ERP] Nota {numero_nota} localizada em 'Não Importadas'! Iniciando lançamento...")
 
-            # 5. Selecionar nota (Submit)
-            btn_submit.first.click()
+            # 5. Selecionar nota (Submit) sem desmarcar caso já seja checkbox marcado
+            try:
+                alvo_sub = btn_submit.first
+                if alvo_sub.get_attribute("type") == "checkbox" and alvo_sub.is_checked():
+                    pass
+                else:
+                    alvo_sub.click()
+            except Exception:
+                btn_submit.first.click()
             time.sleep(1)
 
             # 6. Importar [F2]
@@ -655,10 +671,10 @@ class ERPLancador:
             res_financeiro = self._analisar_contas_a_pagar(numero_nota)
 
             # 10. PROVA OBRIGATÓRIA DE LANÇAMENTO (anti-falso-positivo)
+            # Exige confirmação explícita de "NOTAS IMPORTADAS >= 1" OU que a própria NF apareça na tabela do Cad_0160
             confirmada_diretamente = (
                 importacao_confirmada
-                or cad0160_detectado
-                or res_financeiro.get("tela_financeira_aberta", False)
+                or res_financeiro.get("linha_nota_encontrada", False)
             )
             if not confirmada_diretamente:
                 # Releitura final antes do print caso um iframe tenha acabado de carregar tardiamente
@@ -669,30 +685,31 @@ class ERPLancador:
                 if rejeicao_tardia is not None:
                     return rejeicao_tardia
 
-                print(
-                    f"[ERP - Verificação] Importação da NF {numero_nota} sem confirmação visual direta. "
-                    f"Validando status real no ERP..."
-                )
-                self._salvar_screenshot_erro(numero_nota)
-                esta_importada = self._confirmar_nota_importada_no_erp(numero_nota)
-                if esta_importada is not True:
-                    detalhe_dialog = f" | Alerta: {self.dialog_mensagem}" if self.dialog_mensagem else ""
-                    resumo_tela_curto = " ".join(texto_completo.split())[:160]
-                    motivo_nao_lanc = (
-                        f"NF {numero_nota} não foi confirmada como Importada no ERP"
-                        f"{detalhe_dialog}. Tela: {resumo_tela_curto}"
+                if not estado_tardio["importacao_confirmada"]:
+                    print(
+                        f"[ERP - Verificação] Importação da NF {numero_nota} sem confirmação visual direta. "
+                        f"Validando status real no ERP..."
                     )
-                    print(f"[ERP - Bloqueado Anti-Falso-Positivo] {motivo_nao_lanc}")
-                    return self._registrar_falha_segura(
-                        id_unico,
-                        numero_nota,
-                        origem_contato,
-                        motivo_nao_lanc,
-                        eh_recheck_duplicidade=eh_recheck_duplicidade,
-                        status_original_recheck=status_original_recheck,
-                        max_tentativas=3,
-                        ja_salvou_print=True,
-                    )
+                    self._salvar_screenshot_erro(numero_nota)
+                    esta_importada = self._confirmar_nota_importada_no_erp(numero_nota)
+                    if esta_importada is not True:
+                        detalhe_dialog = f" | Alerta: {self.dialog_mensagem}" if self.dialog_mensagem else ""
+                        resumo_tela_curto = " ".join(texto_completo.split())[:160]
+                        motivo_nao_lanc = (
+                            f"NF {numero_nota} não foi confirmada como Importada no ERP"
+                            f"{detalhe_dialog}. Tela: {resumo_tela_curto}"
+                        )
+                        print(f"[ERP - Bloqueado Anti-Falso-Positivo] {motivo_nao_lanc}")
+                        return self._registrar_falha_segura(
+                            id_unico,
+                            numero_nota,
+                            origem_contato,
+                            motivo_nao_lanc,
+                            eh_recheck_duplicidade=eh_recheck_duplicidade,
+                            status_original_recheck=status_original_recheck,
+                            max_tentativas=3,
+                            ja_salvou_print=True,
+                        )
 
             # 11. SAÍDA FINAL
             self._fechar_iframe_ou_sair()
