@@ -37,7 +37,7 @@ from src.database import (
     reprocessar_erros,
     reabrir_nota_por_numero,
 )
-from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada
+from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada, listar_resumo_relatorio
 from src.erp import ERPLancador
 from src.whatsapp import WhatsAppMonitor
 from src.backup import executar_backup
@@ -629,17 +629,17 @@ class App(tk.Tk):
     def _limpar_inconsistencias(self):
         confirmar = messagebox.askyesno(
             "Limpar Relatórios de Inconsistências",
-            "Deseja realmente limpar todos os relatórios de inconsistências?\n\n"
+            "Deseja realmente limpar os relatórios de inconsistências?\n\n"
             "• Serão ZERADOS:\n"
             "   - Duplicidades no ERP\n"
-            "   - Produtos sem Cadastro\n"
             "   - Notas Inexistentes\n"
             "   - Outros Erros\n"
             "   - Notas Sem Boletos\n"
             "   - Boletos Divergentes (> R$ 7)\n\n"
             "• Ficarão 100% PRESERVADOS:\n"
             "   - Todas as notas Lançadas com sucesso (notas_lancadas.csv)\n"
-            "   - Todas as notas com status Pendente\n\n"
+            "   - Todas as notas com status Pendente\n"
+            "   - Notas de Produtos sem Cadastro (baixadas automaticamente após lançamento no ERP)\n\n"
             "Esta ação pode ser feita mesmo com a automação em andamento.\n\n"
             "Deseja prosseguir?"
         )
@@ -648,7 +648,6 @@ class App(tk.Tk):
 
         arquivos_a_limpar = [
             "duplicidades.csv",
-            "produtos_sem_cadastro.csv",
             "notas_inexistentes.csv",
             "outros_erros.csv",
             "notas_sem_boleto.csv",
@@ -666,7 +665,9 @@ class App(tk.Tk):
         try:
             with get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute("DELETE FROM notas WHERE status NOT IN ('pendente', 'aguardando_retry', 'verificar_duplicidade', 'lancado')")
+                cursor.execute(
+                    "DELETE FROM notas WHERE status NOT IN ('pendente', 'aguardando_retry', 'verificar_duplicidade', 'produto_sem_cadastro', 'lancado')"
+                )
                 conn.commit()
         except Exception as e:
             print(f"[Painel] Aviso ao limpar banco: {e}")
@@ -674,12 +675,12 @@ class App(tk.Tk):
         self._atualizar_metricas()
         print("\n" + "=" * 65)
         print("[Painel] 🧹 Relatórios de inconsistências zerados com sucesso!")
-        print("[Painel] ✅ Notas lançadas e pendentes foram 100% preservadas.")
+        print("[Painel] ✅ Notas lançadas, pendentes e s/ Cadastro foram 100% preservadas.")
         print("=" * 65 + "\n")
         messagebox.showinfo(
             "Sucesso",
             "Relatórios de inconsistências foram limpos com sucesso!\n\n"
-            "Todas as notas Lançadas e Pendentes continuam intactas."
+            "Notas Lançadas, Pendentes e s/ Cadastro continuam intactas."
         )
 
     def _reprocessar_erros(self):
@@ -961,6 +962,7 @@ class App(tk.Tk):
             backup_inicial_feito = False
             ultimo_backup = time.time()
             ultima_checagem_sem_cad = time.time()
+            ultimo_relatorio_horario = time.time()
 
             try:
                 while not self.evento_parar.is_set():
@@ -1042,10 +1044,16 @@ class App(tk.Tk):
                                                     # Dispara alerta de inconsistência/boleto se configurado
                                                     self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
 
-                                            # Conferência periódica de notas 's/ Cadastro' a cada 30 minutos (1800s)
-                                            if erp_pronto and (time.time() - ultima_checagem_sem_cad >= 1800):
+                                            # Conferência de 's/ Cadastro' a cada 30 min e relatório horário de 1 em 1 hora
+                                            agora_ts = time.time()
+                                            eh_hora_relatorio = (agora_ts - ultimo_relatorio_horario >= 3600)
+                                            if erp_pronto and (eh_hora_relatorio or (agora_ts - ultima_checagem_sem_cad >= 1800)):
                                                 self._conciliar_notas_sem_cadastro(erp, zap_inst=zap)
                                                 ultima_checagem_sem_cad = time.time()
+
+                                            if eh_hora_relatorio:
+                                                self._enviar_relatorio_horario_whatsapp(zap, num_alerta)
+                                                ultimo_relatorio_horario = time.time()
 
                                             # Backup automático periódico a cada 6 horas
                                             if time.time() - ultimo_backup >= 21600:
@@ -1206,6 +1214,64 @@ class App(tk.Tk):
                 )
         except Exception as err_alerta:
             print(f"[WhatsApp] Aviso ao enviar alerta: {err_alerta}")
+
+    def _montar_mensagem_relatorio_horario(self) -> Optional[str]:
+        """Monta o resumo horário de pendências (s/ Cadastro, Erros, Duplicadas, s/ Boleto e Divergentes)."""
+        def _fmt_lista(valores, limite=15):
+            itens = [str(v) for v in valores if str(v).strip()]
+            if not itens:
+                return ""
+            exibidos = ", ".join(itens[:limite])
+            if len(itens) > limite:
+                exibidos += f" (+{len(itens) - limite})"
+            return exibidos
+
+        sem_cad = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("produto_sem_cadastro")))
+        erros = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("erro")))
+        inexistentes = list(dict.fromkeys(n["numero_nota"] for n in obter_notas_por_status("nota_inexistente")))
+        duplicadas = [d["numero"] for d in listar_resumo_relatorio("duplicidades.csv")]
+        sem_boleto = [d["numero"] for d in listar_resumo_relatorio("notas_sem_boleto.csv")]
+        boletos_div_raw = listar_resumo_relatorio("boletos_divergentes.csv")
+        boletos_div = [
+            f"{d['numero']} (+R$ {d['extra']})" if d.get("extra") else d["numero"]
+            for d in boletos_div_raw
+        ]
+
+        secoes = []
+        if sem_cad:
+            secoes.append(f"⚠️ *Pendentes s/ Cadastro ({len(sem_cad)}):*\n   NFs: {_fmt_lista(sem_cad)}")
+        if erros:
+            secoes.append(f"❌ *Outros Erros ({len(erros)}):*\n   NFs: {_fmt_lista(erros)}")
+        if inexistentes:
+            secoes.append(f"🔎 *Notas Inexistentes ({len(inexistentes)}):*\n   NFs: {_fmt_lista(inexistentes)}")
+        if duplicadas:
+            secoes.append(f"🔁 *Duplicadas ({len(duplicadas)}):*\n   NFs: {_fmt_lista(duplicadas)}")
+        if sem_boleto:
+            secoes.append(f"🧾 *Sem Boleto ({len(sem_boleto)}):*\n   NFs: {_fmt_lista(sem_boleto)}")
+        if boletos_div:
+            secoes.append(f"💰 *Boletos Divergentes ({len(boletos_div)}):*\n   NFs: {_fmt_lista(boletos_div)}")
+
+        if not secoes:
+            return None
+
+        hora = datetime.now().strftime("%H:%M")
+        return f"📊 *Relatório Horário — Lançador de Notas* ({hora})\n\n" + "\n\n".join(secoes)
+
+    def _enviar_relatorio_horario_whatsapp(self, zap, num_alerta: str) -> bool:
+        """Envia o resumo horário consolidado para o WhatsApp de alertas caso haja pendências."""
+        if not num_alerta:
+            return False
+        try:
+            msg = self._montar_mensagem_relatorio_horario()
+            if not msg:
+                return False
+            enviado = zap.enviar_alerta(num_alerta, msg)
+            if enviado:
+                print(f"[WhatsApp - Relatório Horário] Resumo enviado para '{num_alerta}'.")
+            return bool(enviado)
+        except Exception as err:
+            print(f"[WhatsApp - Relatório Horário] Aviso ao enviar resumo: {err}")
+            return False
 
     def _atualizar_metricas(self):
         try:

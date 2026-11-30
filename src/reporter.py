@@ -2,6 +2,7 @@ import csv
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Dict, List
 from .config import REPORTS_DIR
 
 CABECALHO_PADRAO = ["Data_Hora", "Numero_Nota", "Origem_Contato", "Detalhes"]
@@ -130,6 +131,42 @@ def remover_nota_do_relatorio(nome_arquivo: str, numero_nota: str) -> int:
             print(f"[Relatório - Aviso] Falha ao remover NF {num_alvo} de '{nome_arquivo}': {err}")
             return 0
     return 0
+
+
+def listar_resumo_relatorio(nome_arquivo: str) -> List[Dict[str, str]]:
+    """
+    Lê um arquivo CSV de relatório e retorna ocorrências únicas por número de nota
+    (com eventual detalhe extra, como diferença de valor em boletos divergentes).
+    """
+    caminho = REPORTS_DIR / nome_arquivo
+    if not caminho.exists():
+        return []
+
+    try:
+        with open(caminho, mode="r", newline="", encoding="utf-8-sig") as f:
+            linhas = list(csv.reader(f, delimiter=";"))
+        if len(linhas) <= 1:
+            return []
+
+        cabecalho = [c.strip().lower() for c in linhas[0]]
+        idx_dif = cabecalho.index("diferenca") if "diferenca" in cabecalho else -1
+
+        itens_por_chave: Dict[str, Dict[str, str]] = {}
+        for linha in linhas[1:]:
+            if len(linha) <= 1:
+                continue
+            num = linha[1].strip()
+            if not num:
+                continue
+            chave = num.lstrip("0") or num
+            extra = ""
+            if idx_dif != -1 and idx_dif < len(linha):
+                extra = linha[idx_dif].strip()
+            itens_por_chave[chave] = {"numero": num, "extra": extra}
+
+        return list(itens_por_chave.values())
+    except Exception:
+        return []
 
 
 def registrar_nota_lancada(numero_nota: str, origem_contato: str, detalhes: str = "Lançamento concluído com sucesso") -> None:

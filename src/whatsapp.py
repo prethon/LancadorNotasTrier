@@ -394,6 +394,8 @@ class WhatsAppMonitor:
             "alerta boleto divergente",
             "alerta de boleto divergente",
             "alerta de erro no lançamento",
+            "relatório horário",
+            "relatorio horario",
         )
         return any(assinatura in texto_low for assinatura in assinaturas_alerta)
 

@@ -1,5 +1,5 @@
 {
-  "versao": "1.2.20",
+  "versao": "1.2.21",
   "data_lancamento": "2026-11-30",
-  "descricao": "Atualização automática: app.py, src/database.py, src/erp.py, src/reporter.py"
+  "descricao": "Atualização automática: app.py, src/reporter.py, src/whatsapp.py"
 }
