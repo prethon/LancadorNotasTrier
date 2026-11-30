@@ -282,12 +282,17 @@ class ERPLancador:
                 cels = candidato_tr.locator("td, div[role='cell'], div[role='gridcell']")
                 return [cels.nth(k).inner_text().strip() for k in range(cels.count())]
 
+            def _texto_contem_nota(txt: str) -> bool:
+                num_alvo = str(numero_nota).strip()
+                num_sem_zero = num_alvo.lstrip("0") or num_alvo
+                return (num_alvo in txt) or (num_sem_zero in txt)
+
             def _linha_parece_cad0160(textos: list) -> bool:
                 if len(textos) < 6:
                     return False
                 idx_n = -1
                 for idx, t in enumerate(textos):
-                    if numero_nota in t:
+                    if _texto_contem_nota(t):
                         idx_n = idx
                         break
                 if idx_n == -1:
@@ -304,7 +309,7 @@ class ERPLancador:
                     linhas_cad = tabela_cad.last.locator("tr")
                     for i in range(linhas_cad.count() - 1, -1, -1):
                         txt = linhas_cad.nth(i).inner_text()
-                        if numero_nota in txt and "Total Nota" not in txt:
+                        if _texto_contem_nota(txt) and "Total Nota" not in txt:
                             textos = _extrair_celulas_validas(linhas_cad.nth(i))
                             if _linha_parece_cad0160(textos):
                                 return textos
@@ -313,7 +318,7 @@ class ERPLancador:
                 linhas = escopo.locator("table tr, div[role='row']")
                 for i in range(linhas.count() - 1, -1, -1):
                     txt = linhas.nth(i).inner_text()
-                    if numero_nota in txt and "Total Nota" not in txt:
+                    if _texto_contem_nota(txt) and "Total Nota" not in txt:
                         textos = _extrair_celulas_validas(linhas.nth(i))
                         if _linha_parece_cad0160(textos):
                             return textos
@@ -360,17 +365,19 @@ class ERPLancador:
             if celulas_textos:
                 total_celulas = len(celulas_textos)
 
-                # Localiza a célula exata do número da nota (priorizando igualdade exata antes de substring)
+                # Localiza a célula exata do número da nota (priorizando igualdade exata com/sem zeros à esquerda)
                 idx_nota = 0
                 num_alvo = str(numero_nota).strip()
+                num_sem_zero = num_alvo.lstrip("0") or num_alvo
                 encontrou_nota = False
                 for idx, c_txt in enumerate(celulas_textos):
-                    if c_txt.strip() == num_alvo:
+                    c_limpo = c_txt.strip()
+                    if c_limpo in (num_alvo, num_sem_zero) or (c_limpo.isdigit() and (c_limpo.lstrip("0") or c_limpo) == num_sem_zero):
                         idx_nota = idx
                         encontrou_nota = True
                         break
                 if not encontrou_nota:
-                    padrao_nf = re.compile(rf"\b{re.escape(num_alvo)}\b")
+                    padrao_nf = re.compile(rf"\b0*{re.escape(num_sem_zero)}\b")
                     for idx, c_txt in enumerate(celulas_textos):
                         if padrao_nf.search(c_txt):
                             idx_nota = idx
@@ -378,7 +385,7 @@ class ERPLancador:
                             break
                 if not encontrou_nota:
                     for idx, c_txt in enumerate(celulas_textos):
-                        if num_alvo in c_txt:
+                        if num_alvo in c_txt or num_sem_zero in c_txt:
                             idx_nota = idx
                             break
 
@@ -457,10 +464,10 @@ class ERPLancador:
             return {"status": "adiado", "mensagem": msg}
 
         try:
-            # 0. Garante que não há modal/iframe residual aberto e limpa filtros anteriores
-            if self.page.locator("div.modal_container, iframe").count() > 0:
+            # 0. Garante que não há modal/iframe realmente VISÍVEL residual aberto e limpa filtros
+            if self._modal_visivel_aberto(incluir_iframe=True):
                 self._fechar_iframe_ou_sair()
-            if self.page.locator("div.modal_container").count() > 0:
+            if self._modal_visivel_aberto(incluir_iframe=False):
                 print("[ERP - Auto-Recuperação] Modal persistente detectado antes da nota. Recarregando tela Rec_1020...")
                 try:
                     self.page.reload(wait_until="load", timeout=30000)
@@ -489,44 +496,36 @@ class ERPLancador:
                     filtros.first.click()
                     time.sleep(0.5)
 
-            # 3. Número da nota
+            # 3. Número da nota (tenta exatamente como recebido; se começar com '0' e não listar, tenta sem zeros à esquerda)
             campo_nota = self._obter_campo_nota()
 
             num_str = str(numero_nota).strip()
-            campo_nota.first.click()
-            campo_nota.first.fill(num_str)
-            campo_nota.first.press("Enter")
-            time.sleep(1.2)
-
-            # Verifica se a nota apareceu na caixa/lista logo abaixo do campo ao pressionar Enter
-            if not self._nota_apareceu_na_lista_filtro(num_str):
-                time.sleep(1.2)
-                if not self._nota_apareceu_na_lista_filtro(num_str):
-                    try:
-                        campo_nota.first.fill("")
-                    except Exception:
-                        pass
-                    msg = f"Nota {num_str} não existe no ERP (não apareceu na lista de filtro ao digitar)."
-                    if eh_recheck_duplicidade:
-                        return self._registrar_falha_segura(
-                            id_unico,
-                            num_str,
-                            origem_contato,
-                            msg,
-                            eh_recheck_duplicidade=True,
-                            status_original_recheck=status_original_recheck,
-                            max_tentativas=2,
-                        )
-                    novo_status, tentativa_atual = registrar_falha_lancamento(
-                        id_unico, msg, max_tentativas=2
+            if not self._preencher_filtro_nota(campo_nota, num_str):
+                try:
+                    campo_nota.first.fill("")
+                except Exception:
+                    pass
+                msg = f"Nota {num_str} não existe no ERP (não apareceu na lista de filtro ao digitar)."
+                if eh_recheck_duplicidade:
+                    return self._registrar_falha_segura(
+                        id_unico,
+                        num_str,
+                        origem_contato,
+                        msg,
+                        eh_recheck_duplicidade=True,
+                        status_original_recheck=status_original_recheck,
+                        max_tentativas=2,
                     )
-                    if novo_status == "aguardando_retry":
-                        print(
-                            f"[ERP - Nova Tentativa {tentativa_atual}/2] Nota {num_str} não apareceu no filtro; "
-                            f"nova checagem automática em ~30s."
-                        )
-                        return {"status": "aguardando_retry", "mensagem": msg}
-                    return self._marcar_nota_inexistente(id_unico, num_str, origem_contato, msg)
+                novo_status, tentativa_atual = registrar_falha_lancamento(
+                    id_unico, msg, max_tentativas=2
+                )
+                if novo_status == "aguardando_retry":
+                    print(
+                        f"[ERP - Nova Tentativa {tentativa_atual}/2] Nota {num_str} não apareceu no filtro; "
+                        f"nova checagem automática em ~30s."
+                    )
+                    return {"status": "aguardando_retry", "mensagem": msg}
+                return self._marcar_nota_inexistente(id_unico, num_str, origem_contato, msg)
 
             # 4. Consultar em 'Não Importadas'
             print(f"[ERP] Consultando nota {numero_nota} no filtro 'Não Importadas'...")
@@ -705,7 +704,7 @@ class ERPLancador:
 
             self._fechar_iframe_ou_sair()
             try:
-                if self.page and self.page.locator("div.modal_container, iframe").count() > 0:
+                if self.page and self._modal_visivel_aberto(incluir_iframe=True):
                     print("[ERP] Modal/iframe persistente após falha; recarregando tela do ERP...")
                     self.page.reload(wait_until="load", timeout=30000)
                     time.sleep(1.2)
@@ -741,6 +740,27 @@ class ERPLancador:
         except Exception:
             pass
 
+    def _modal_visivel_aberto(self, incluir_iframe: bool = True) -> bool:
+        """Verifica se há modal_container ou iframe realmente visível na tela (ignora elementos ocultos)."""
+        try:
+            seletor = "div.modal_container, iframe" if incluir_iframe else "div.modal_container"
+            itens = self.page.locator(seletor)
+            qtd = itens.count()
+            if qtd == 0:
+                return False
+            for idx in range(qtd):
+                try:
+                    el = itens.nth(idx)
+                    if el.is_visible():
+                        box = el.bounding_box()
+                        if box and box.get("width", 0) > 10 and box.get("height", 0) > 10:
+                            return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            return False
+
     def _fechar_iframe_ou_sair(self) -> None:
         """Fecha qualquer modal/iframe aberto (Sair, Fechar, Voltar, Cancelar, OK ou Esc)."""
         try:
@@ -759,7 +779,7 @@ class ERPLancador:
                 """Tenta cada botão realmente visível (bounding_box > 0) até o modal sumir."""
                 btns = escopo.locator(seletor)
                 for b_idx in range(btns.count()):
-                    if self.page.locator("div.modal_container, iframe").count() == 0:
+                    if not self._modal_visivel_aberto(incluir_iframe=True):
                         return True
                     try:
                         cand = btns.nth(b_idx)
@@ -771,15 +791,15 @@ class ERPLancador:
                             continue
                         cand.click(timeout=3000)
                         time.sleep(0.8)
-                        if self.page.locator("div.modal_container, iframe").count() == 0:
+                        if not self._modal_visivel_aberto(incluir_iframe=True):
                             return True
                     except Exception:
                         continue
-                return self.page.locator("div.modal_container, iframe").count() == 0
+                return not self._modal_visivel_aberto(incluir_iframe=True)
 
             # Executa até 2 rodadas para fechar modais empilhados (ex: Contas a Pagar + Resumo)
             for _ in range(2):
-                if self.page.locator("div.modal_container, iframe").count() == 0 and self.page.get_by_role("button", name="Sair [Esc]").count() == 0:
+                if not self._modal_visivel_aberto(incluir_iframe=True) and self.page.get_by_role("button", name="Sair [Esc]").count() == 0:
                     break
 
                 # 1. Tenta fechar por dentro de todos os iframes abertos
@@ -798,7 +818,7 @@ class ERPLancador:
                             continue
 
                         # Se o modal ainda estiver aberto, tenta Escape diretamente dentro do iframe
-                        if self.page.locator("div.modal_container, iframe").count() > 0:
+                        if self._modal_visivel_aberto(incluir_iframe=True):
                             try:
                                 frame.locator("body").press("Escape")
                                 time.sleep(0.6)
@@ -808,7 +828,7 @@ class ERPLancador:
                         pass
 
                 # 2. Tenta fechar pelo botão visível do container do modal
-                if self.page.locator("div.modal_container, iframe").count() > 0:
+                if self._modal_visivel_aberto(incluir_iframe=True):
                     _clicar_visiveis_no_escopo(
                         self.page,
                         "div.modal_container button:has-text('Sair'), div.modal_container button:has-text('Fechar'), "
@@ -822,7 +842,7 @@ class ERPLancador:
                     )
 
                 # 3. Tenta botão 'Sair [Esc]' na própria página
-                if self.page.locator("div.modal_container, iframe").count() > 0 or self.page.get_by_role("button", name="Sair [Esc]").count() > 0:
+                if self._modal_visivel_aberto(incluir_iframe=True) or self.page.get_by_role("button", name="Sair [Esc]").count() > 0:
                     try:
                         btn_sair = self.page.get_by_role("button", name="Sair [Esc]")
                         for s_idx in range(btn_sair.count()):
@@ -831,7 +851,7 @@ class ERPLancador:
                                 if cand_s.is_visible():
                                     cand_s.click(timeout=3000)
                                     time.sleep(0.8)
-                                    if self.page.locator("div.modal_container, iframe").count() == 0:
+                                    if not self._modal_visivel_aberto(incluir_iframe=True):
                                         break
                             except Exception:
                                 continue
@@ -839,11 +859,11 @@ class ERPLancador:
                         pass
 
                 # 4. Último recurso: tecla Escape na página se o modal ainda persistir
-                if self.page.locator("div.modal_container, iframe").count() > 0:
+                if self._modal_visivel_aberto(incluir_iframe=True):
                     self.page.keyboard.press("Escape")
                     time.sleep(0.6)
 
-            if self.page.locator("div.modal_container").count() > 0:
+            if self._modal_visivel_aberto(incluir_iframe=True):
                 try:
                     botoes_visiveis = self.page.evaluate("""() => {
                         const res = [];
@@ -869,14 +889,49 @@ class ERPLancador:
         except Exception:
             pass
 
+    def _preencher_filtro_nota(self, campo_nota, numero_nota: str) -> bool:
+        """Preenche o filtro de NF com fallback automático removendo zeros à esquerda (ex: 012933270 -> 12933270)."""
+        num_str = str(numero_nota).strip()
+        num_sem_zero = num_str.lstrip("0") or num_str
+
+        campo_nota.first.click()
+        campo_nota.first.fill(num_str)
+        campo_nota.first.press("Enter")
+        time.sleep(1.2)
+
+        apareceu = self._nota_apareceu_na_lista_filtro(num_str)
+        if not apareceu:
+            time.sleep(1.2)
+            apareceu = self._nota_apareceu_na_lista_filtro(num_str)
+
+        if not apareceu and num_sem_zero != num_str:
+            print(f"[ERP] Nota {num_str} não listada com zero à esquerda; tentando '{num_sem_zero}'...")
+            try:
+                campo_nota.first.fill("")
+            except Exception:
+                pass
+            campo_nota.first.click()
+            campo_nota.first.fill(num_sem_zero)
+            campo_nota.first.press("Enter")
+            time.sleep(1.2)
+            apareceu = self._nota_apareceu_na_lista_filtro(num_sem_zero)
+            if not apareceu:
+                time.sleep(1.2)
+                apareceu = self._nota_apareceu_na_lista_filtro(num_sem_zero)
+
+        return apareceu
+
     def _nota_apareceu_na_lista_filtro(self, numero_nota: str) -> bool:
         """
         Verifica se após digitar a nota e pressionar Enter, ela foi adicionada
         na caixa/lista de seleção logo abaixo do campo 'Número nota fiscal' (ex: '1 - 7484959').
+        Aceita tanto com quanto sem zeros à esquerda.
         """
         try:
-            num_esc = re.escape(str(numero_nota).strip())
-            padrao = re.compile(rf"(?:^|\s|-){num_esc}(?:\s|$)")
+            num_limpo = str(numero_nota).strip()
+            num_sem_zero = num_limpo.lstrip("0") or num_limpo
+            num_regex = rf"0*{re.escape(num_sem_zero)}"
+            padrao = re.compile(rf"(?:^|\s|-){num_regex}(?:\s|$)")
 
             # 1. Verifica opções de <select> (comum no SGFPOD/WebSpeed)
             opcoes = self.page.locator("select option, [role='option'], [role='listbox'] li")
@@ -886,7 +941,7 @@ class ERPLancador:
                     return True
 
             # 2. Fallback caso o componente use uma div/lista customizada com o padrão "1 - <nota>"
-            itens_custom = self.page.get_by_text(re.compile(rf"^\s*\d+\s*-\s*{num_esc}\s*$"))
+            itens_custom = self.page.get_by_text(re.compile(rf"^\s*\d+\s*-\s*{num_regex}\s*$"))
             if itens_custom.count() > 0:
                 return True
 
@@ -1044,7 +1099,7 @@ class ERPLancador:
         """
         try:
             self._fechar_iframe_ou_sair()
-            if self.page.locator("div.modal_container, iframe").count() > 0:
+            if self._modal_visivel_aberto(incluir_iframe=True):
                 self.page.reload(wait_until="load", timeout=30000)
                 time.sleep(1.5)
                 self.verificar_ou_recuperar_sessao()
@@ -1058,12 +1113,8 @@ class ERPLancador:
                     time.sleep(0.5)
                 campo_nota = self._obter_campo_nota()
 
-            num_str = str(numero_nota).strip()
             if campo_nota.count() > 0:
-                campo_nota.first.click()
-                campo_nota.first.fill(num_str)
-                campo_nota.first.press("Enter")
-                time.sleep(1.0)
+                self._preencher_filtro_nota(campo_nota, numero_nota)
 
             self._selecionar_filtro("Importadas")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
