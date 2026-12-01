@@ -499,15 +499,13 @@ class ERPLancador:
             return {"status": "adiado", "mensagem": msg}
 
         try:
-            # 0. Garante que não há modal/iframe realmente VISÍVEL residual aberto e limpa filtros
+            # 0. Garante que não há modal/iframe/overlay realmente VISÍVEL residual aberto e limpa filtros
             if self._modal_visivel_aberto(incluir_iframe=True):
                 self._fechar_iframe_ou_sair()
-            if self._modal_visivel_aberto(incluir_iframe=False):
+            if self._modal_visivel_aberto(incluir_iframe=True):
                 print("[ERP - Auto-Recuperação] Modal persistente detectado antes da nota. Recarregando tela Rec_1020...")
                 try:
-                    self.page.reload(wait_until="load", timeout=30000)
-                    time.sleep(1.5)
-                    self.verificar_ou_recuperar_sessao()
+                    self._recarregar_e_reautenticar()
                 except Exception as err_rec:
                     print(f"[ERP - Auto-Recuperação] Aviso ao recarregar tela: {err_rec}")
             self._limpar_filtros_tela()
@@ -515,24 +513,8 @@ class ERPLancador:
             # 1. Garantir filtro 'Não Importadas'
             self._selecionar_filtro("Não Importadas")
 
-            # 2. Filtros Avançados (só clica se o campo de nota ainda não estiver visível)
-            campo_nota = self._obter_campo_nota()
-
-            precisa_abrir_filtros = (campo_nota.count() == 0)
-            if not precisa_abrir_filtros:
-                try:
-                    precisa_abrir_filtros = not campo_nota.first.is_visible()
-                except Exception:
-                    precisa_abrir_filtros = True
-
-            if precisa_abrir_filtros:
-                filtros = self.page.get_by_text("Filtros Avançados")
-                if filtros.count() > 0:
-                    filtros.first.click()
-                    time.sleep(0.5)
-
-            # 3. Número da nota (tenta exatamente como recebido; se começar com '0' e não listar, tenta sem zeros à esquerda)
-            campo_nota = self._obter_campo_nota()
+            # 2. Filtros Avançados (protegido contra popup/overlay tardio)
+            campo_nota = self._garantir_campo_nota_visivel()
 
             num_str = str(numero_nota).strip()
             if not self._preencher_filtro_nota(campo_nota, num_str):
@@ -797,9 +779,7 @@ class ERPLancador:
             try:
                 if self.page and self._modal_visivel_aberto(incluir_iframe=True):
                     print("[ERP] Modal/iframe persistente após falha; recarregando tela do ERP...")
-                    self.page.reload(wait_until="load", timeout=30000)
-                    time.sleep(1.2)
-                    self.verificar_ou_recuperar_sessao()
+                    self._recarregar_e_reautenticar()
             except Exception as rec_err:
                 print(f"[ERP - Aviso] Falha ao resetar tela pós-erro: {rec_err}")
 
@@ -819,6 +799,73 @@ class ERPLancador:
             "input[type='text'][name*='nota'], input[type='text'][id*='nota']"
         )
 
+    def _recarregar_e_reautenticar(self) -> bool:
+        """
+        Recarrega a tela Rec_1020 e aguarda eventual popup de autenticação secundária (Usuário*)
+        ou expiração de sessão antes de liberar a tela para cliques.
+        """
+        self.page.reload(wait_until="load", timeout=30000)
+        for _ in range(6):
+            try:
+                if (
+                    self.page.get_by_role("textbox", name="Usuário*").count() > 0
+                    or self.page.get_by_role("textbox", name="Usuário", exact=True).count() > 0
+                    or "login.pod" in (self.page.url or "").lower()
+                ):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        ok = self.verificar_ou_recuperar_sessao()
+        if ok and self._modal_visivel_aberto(incluir_iframe=True):
+            time.sleep(0.6)
+            ok = self.verificar_ou_recuperar_sessao()
+        return ok
+
+    def _garantir_campo_nota_visivel(self):
+        """
+        Garante que o campo 'Número nota fiscal' esteja visível, desbloqueando eventual
+        popup de autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
+        """
+        campo_nota = self._obter_campo_nota()
+        precisa_abrir_filtros = (campo_nota.count() == 0)
+        if not precisa_abrir_filtros:
+            try:
+                precisa_abrir_filtros = not campo_nota.first.is_visible()
+            except Exception:
+                precisa_abrir_filtros = True
+        if not precisa_abrir_filtros:
+            return campo_nota
+
+        for tentativa in range(2):
+            try:
+                if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
+                    self.verificar_ou_recuperar_sessao()
+                elif self._modal_visivel_aberto(incluir_iframe=True):
+                    self._fechar_iframe_ou_sair()
+                    if self._modal_visivel_aberto(incluir_iframe=True):
+                        self._recarregar_e_reautenticar()
+            except Exception:
+                pass
+
+            filtros = self.page.get_by_text("Filtros Avançados")
+            if filtros.count() > 0:
+                try:
+                    filtros.first.click(timeout=10000)
+                    time.sleep(0.5)
+                    break
+                except Exception:
+                    if tentativa == 0:
+                        if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
+                            self.verificar_ou_recuperar_sessao()
+                        else:
+                            self._recarregar_e_reautenticar()
+                    else:
+                        raise
+
+        return self._obter_campo_nota()
+
     def _limpar_filtros_tela(self) -> None:
         """Clica no botão 'Limpar [F5]' na tela Rec_1020 para não acumular notas na caixa de filtro."""
         try:
@@ -832,9 +879,9 @@ class ERPLancador:
             pass
 
     def _modal_visivel_aberto(self, incluir_iframe: bool = True) -> bool:
-        """Verifica se há modal_container ou iframe realmente visível na tela (ignora elementos ocultos)."""
+        """Verifica se há modal_overlay, modal_container ou iframe realmente visível na tela (ignora elementos ocultos)."""
         try:
-            seletor = "div.modal_container, iframe" if incluir_iframe else "div.modal_container"
+            seletor = "div.modal_overlay, div.modal_container, iframe" if incluir_iframe else "div.modal_overlay, div.modal_container"
             itens = self.page.locator(seletor)
             qtd = itens.count()
             if qtd == 0:
@@ -1202,9 +1249,7 @@ class ERPLancador:
 
             if self._modal_visivel_aberto(incluir_iframe=True):
                 print("[ERP - Aviso] Modal ainda aberto após abortar MS/Lote; recarregando tela Rec_1020...")
-                self.page.reload(wait_until="load", timeout=30000)
-                time.sleep(1.2)
-                self.verificar_ou_recuperar_sessao()
+                self._recarregar_e_reautenticar()
         except Exception as err_abort:
             print(f"[ERP - Aviso] Erro ao abortar importação de controlado: {err_abort}")
 
@@ -1262,18 +1307,10 @@ class ERPLancador:
         try:
             self._fechar_iframe_ou_sair()
             if self._modal_visivel_aberto(incluir_iframe=True):
-                self.page.reload(wait_until="load", timeout=30000)
-                time.sleep(1.5)
-                self.verificar_ou_recuperar_sessao()
+                self._recarregar_e_reautenticar()
 
             self._limpar_filtros_tela()
-            campo_nota = self._obter_campo_nota()
-            if campo_nota.count() == 0 or not campo_nota.first.is_visible():
-                filtros = self.page.get_by_text("Filtros Avançados")
-                if filtros.count() > 0:
-                    filtros.first.click()
-                    time.sleep(0.5)
-                campo_nota = self._obter_campo_nota()
+            campo_nota = self._garantir_campo_nota_visivel()
 
             if campo_nota.count() > 0:
                 self._preencher_filtro_nota(campo_nota, numero_nota)
@@ -1313,19 +1350,11 @@ class ERPLancador:
             if self._modal_visivel_aberto(incluir_iframe=True):
                 self._fechar_iframe_ou_sair()
             if self._modal_visivel_aberto(incluir_iframe=True):
-                self.page.reload(wait_until="load", timeout=30000)
-                time.sleep(1.2)
-                if not self.verificar_ou_recuperar_sessao():
+                if not self._recarregar_e_reautenticar():
                     return None
 
             self._limpar_filtros_tela()
-            campo_nota = self._obter_campo_nota()
-            if campo_nota.count() == 0 or not campo_nota.first.is_visible():
-                filtros = self.page.get_by_text("Filtros Avançados")
-                if filtros.count() > 0:
-                    filtros.first.click()
-                    time.sleep(0.5)
-                campo_nota = self._obter_campo_nota()
+            campo_nota = self._garantir_campo_nota_visivel()
 
             if campo_nota.count() == 0:
                 return None
