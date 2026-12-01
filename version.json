@@ -1,5 +1,5 @@
 {
-  "versao": "1.2.31",
+  "versao": "1.2.32",
   "data_lancamento": "2026-12-01",
-  "descricao": "Atualização automática: src/erp.py"
+  "descricao": "Atualização automática: app.py, src/backup.py, src/diagnostics.py, src/erp.py (+1)"
 }

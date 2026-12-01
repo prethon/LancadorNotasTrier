@@ -9,11 +9,13 @@ from .config import (
     WHATSAPP_SESSION_DIR,
     WHATSAPP_CHAT_ALVO,
     WHATSAPP_IGNORAR,
+    ERROS_PRINTS_DIR,
     MODO_TESTE,
     DATA_DIR,
 )
 from .extractor import extrair_numeros_notas
 from .database import inserir_nota, obter_status_nota, agendar_verificacao_duplicidade
+from .diagnostics import registrar_excecao_log, salvar_screenshot_diagnostico
 from .reporter import registrar_duplicidade
 
 CHECKPOINT_FILE = DATA_DIR / "whatsapp_checkpoint.json"
@@ -156,6 +158,12 @@ class WhatsAppMonitor:
         if self.status_conexao != "qr_code":
             self.status_conexao = "sem_conexao"
         print("[WhatsApp] Tempo limite excedido para autenticação no WhatsApp Web.")
+        salvar_screenshot_diagnostico(
+            self.page,
+            "zap_login_timeout",
+            diretorio=ERROS_PRINTS_DIR,
+            rotulo_log="WhatsApp",
+        )
         return False
 
     def _fechar_modais_whatsapp(self) -> None:
@@ -803,10 +811,18 @@ class WhatsAppMonitor:
         except Exception as err:
             self.status_conexao = "sem_conexao"
             print(f"[WhatsApp - Auto-Recuperação] Falha ao validar sessão: {err}")
+            registrar_excecao_log("WhatsApp sessao", err)
+            salvar_screenshot_diagnostico(
+                self.page,
+                "zap_sessao_erro",
+                diretorio=ERROS_PRINTS_DIR,
+                rotulo_log="WhatsApp",
+            )
             try:
                 self.iniciar()
                 return self.abrir_e_garantir_login(timeout_login=45)
-            except Exception:
+            except Exception as err_rec:
+                registrar_excecao_log("WhatsApp reabrir sessao", err_rec)
                 return False
 
     def ler_mensagens_e_enfileirar(self) -> Tuple[int, List[str]]:
@@ -1423,6 +1439,13 @@ class WhatsAppMonitor:
             return False
         except Exception as e:
             print(f"[WhatsApp - Alerta] Erro ao enviar alerta: {e}")
+            registrar_excecao_log(f"WhatsApp alerta {destino}", e)
+            salvar_screenshot_diagnostico(
+                self.page,
+                "zap_alerta_erro",
+                diretorio=ERROS_PRINTS_DIR,
+                rotulo_log="WhatsApp",
+            )
             self._limpar_busca_whatsapp()
             return False
 

@@ -49,35 +49,46 @@ from src.updater import (
     baixar_e_aplicar_atualizacao,
     reiniciar_aplicacao,
 )
+from src.diagnostics import (
+    classificar_severidade_linha,
+    eh_linha_erro_ou_aviso,
+    limpar_logs_antigos,
+    gravar_linhas_disco,
+    registrar_excecao_log,
+    instalar_hooks_globais,
+)
 from main import etapa_capturar_whatsapp, etapa_lancar_erp, etapa_confirmar_whatsapp, zerar_checkpoint_whatsapp
 
 
 class RedirecionadorTexto:
-    """Redireciona stdout e stderr para a GUI e persiste em arquivo diário rotativo."""
-    def __init__(self, fila_texto: queue.Queue, log_dir: Path = LOGS_DIR, dias_retencao: int = 15):
+    """Redireciona stdout e stderr para a GUI e persiste em logs diários (geral + erros)."""
+    def __init__(
+        self,
+        fila_texto: queue.Queue,
+        log_dir: Path = LOGS_DIR,
+        dias_retencao: int = 15,
+        dias_retencao_erros: int = 30,
+    ):
         self.fila_texto = fila_texto
         self.log_dir = log_dir
         self.dias_retencao = dias_retencao
+        self.dias_retencao_erros = dias_retencao_erros
         self._lock = threading.Lock()
         self._buffer_linha = ""
         self._ultimo_dia_limpeza: Optional[str] = None
+        self._em_gravacao = False
 
     def _limpar_logs_antigos(self, hoje_str: str) -> None:
         if self._ultimo_dia_limpeza == hoje_str:
             return
         self._ultimo_dia_limpeza = hoje_str
-        try:
-            limite = datetime.now() - timedelta(days=self.dias_retencao)
-            for arq in self.log_dir.glob("lancador_*.log"):
-                try:
-                    if datetime.fromtimestamp(arq.stat().st_mtime) < limite:
-                        arq.unlink()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        limpar_logs_antigos(self.log_dir, "lancador_*.log", self.dias_retencao)
+        limpar_logs_antigos(self.log_dir, "erros_*.log", self.dias_retencao_erros)
 
     def _gravar_em_disco(self, texto: str) -> None:
+        if self._em_gravacao:
+            return
+        self._em_gravacao = True
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             agora = datetime.now()
@@ -90,16 +101,24 @@ class RedirecionadorTexto:
 
             linhas = self._buffer_linha.split("\n")
             self._buffer_linha = linhas.pop()
-            caminho_log = self.log_dir / f"lancador_{hoje_str}.log"
             hora_prefix = agora.strftime("%H:%M:%S")
-            with open(caminho_log, mode="a", encoding="utf-8") as f:
-                for linha in linhas:
-                    if linha:
-                        f.write(f"[{hora_prefix}] {linha}\n")
-                    else:
-                        f.write("\n")
+
+            linhas_geral = []
+            linhas_erros = []
+            for linha in linhas:
+                formatada = f"[{hora_prefix}] {linha}\n" if linha else "\n"
+                linhas_geral.append(formatada)
+                if linha and eh_linha_erro_ou_aviso(linha):
+                    linhas_erros.append(formatada)
+
+            if linhas_geral:
+                gravar_linhas_disco(self.log_dir / f"lancador_{hoje_str}.log", linhas_geral, fsync=False)
+            if linhas_erros:
+                gravar_linhas_disco(self.log_dir / f"erros_{hoje_str}.log", linhas_erros, fsync=True)
         except Exception:
             pass
+        finally:
+            self._em_gravacao = False
 
     def write(self, texto):
         self.fila_texto.put(texto)
@@ -250,11 +269,13 @@ class App(tk.Tk):
         self.info_versao = obter_versao_local()
         self.versao_atual = self.info_versao.get("versao", "1.0.0")
 
-        # Redirecionar prints do Python para os logs da janela
+        # Redirecionar prints do Python para os logs da janela e capturar falhas não tratadas
         self.stdout_original = sys.stdout
         self.stderr_original = sys.stderr
-        sys.stdout = RedirecionadorTexto(self.fila_logs)
-        sys.stderr = RedirecionadorTexto(self.fila_logs)
+        redirecionador = RedirecionadorTexto(self.fila_logs)
+        sys.stdout = redirecionador
+        sys.stderr = redirecionador
+        instalar_hooks_globais(LOGS_DIR)
 
         self._construir_interface()
         self._agendar_metricas()
@@ -579,13 +600,21 @@ class App(tk.Tk):
         btn_abrir_relatorios.pack(side=tk.LEFT, padx=(0, 6))
         self._tip(btn_abrir_relatorios, "Abre a pasta com todos os relatórios CSV e prints de erro.")
 
+        btn_log_erros = ttk.Button(
+            frame_rodape_logs,
+            text="⚠️ Log de Erros",
+            command=self._abrir_log_erros,
+        )
+        btn_log_erros.pack(side=tk.LEFT, padx=(0, 6))
+        self._tip(btn_log_erros, "Abre o arquivo de erros de hoje (data/logs/erros_AAAA-MM-DD.log) ou a pasta de logs.")
+
         btn_backup = ttk.Button(
             frame_rodape_logs,
             text="💾 Backup Agora",
             command=lambda: executar_backup(),
         )
         btn_backup.pack(side=tk.LEFT, padx=(0, 6))
-        self._tip(btn_backup, "Gera imediatamente um backup .zip do banco de dados e relatórios.")
+        self._tip(btn_backup, "Gera imediatamente um backup .zip do banco de dados, relatórios e logs de erro.")
 
         btn_limpar_logs = ttk.Button(
             frame_rodape_logs,
@@ -604,6 +633,9 @@ class App(tk.Tk):
             font=("Menlo", 9),
             height=10,
         )
+        self.txt_logs.tag_config("erro", foreground="#ff6b6b")
+        self.txt_logs.tag_config("aviso", foreground="#ffd166")
+        self.txt_logs.tag_config("sucesso", foreground="#6ee7b7")
         self.txt_logs.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         # ================= ABA 2: CONFIGURAÇÕES & AVANÇADO =================
@@ -1076,17 +1108,39 @@ class App(tk.Tk):
                 "Na próxima vez que o robô iniciar, ele considerará as mensagens a partir deste instante."
             )
 
+    def _abrir_caminho_sistema(self, caminho: Path) -> None:
+        caminho_str = str(caminho.resolve())
+        if sys.platform == "darwin":
+            subprocess.run(["open", caminho_str])
+        elif sys.platform == "win32":
+            os.startfile(caminho_str)
+        else:
+            subprocess.run(["xdg-open", caminho_str])
+
     def _abrir_pasta_relatorios(self):
         try:
-            caminho = str(REPORTS_DIR.resolve())
-            if sys.platform == "darwin":
-                subprocess.run(["open", caminho])
-            elif sys.platform == "win32":
-                os.startfile(caminho)
-            else:
-                subprocess.run(["xdg-open", caminho])
+            self._abrir_caminho_sistema(REPORTS_DIR)
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir a pasta: {e}")
+
+    def _abrir_log_erros(self):
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            hoje = datetime.now().strftime("%Y-%m-%d")
+            arq_erros = LOGS_DIR / f"erros_{hoje}.log"
+            arq_geral = LOGS_DIR / f"lancador_{hoje}.log"
+            if arq_erros.exists():
+                self._abrir_caminho_sistema(arq_erros)
+            elif arq_geral.exists():
+                messagebox.showinfo(
+                    "Sem Erros Hoje",
+                    f"Nenhum erro foi registrado hoje!\nAbrindo o log geral ({arq_geral.name}).",
+                )
+                self._abrir_caminho_sistema(arq_geral)
+            else:
+                self._abrir_caminho_sistema(LOGS_DIR)
+        except Exception as e:
+            messagebox.showerror("Erro", f"Não foi possível abrir o log de erros: {e}")
 
     def _abrir_arquivo_relatorio(self, nome_arquivo):
         try:
@@ -1094,13 +1148,7 @@ class App(tk.Tk):
             if not caminho.exists():
                 messagebox.showinfo("Relatório Vazio", f"Nenhuma ocorrência registrada em '{nome_arquivo}' até o momento.")
                 return
-            caminho_str = str(caminho.resolve())
-            if sys.platform == "darwin":
-                subprocess.run(["open", caminho_str])
-            elif sys.platform == "win32":
-                os.startfile(caminho_str)
-            else:
-                subprocess.run(["xdg-open", caminho_str])
+            self._abrir_caminho_sistema(caminho)
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir o arquivo: {e}")
 
@@ -1172,6 +1220,7 @@ class App(tk.Tk):
                 funcao_alvo()
             except Exception as e:
                 print(f"[Painel - Erro] {e}")
+                registrar_excecao_log(f"Painel worker ({mensagem_status})", e, log_dir=LOGS_DIR)
             finally:
                 self.after(0, lambda: self._definir_estado(False))
                 self.after(0, self._atualizar_metricas)
@@ -1375,6 +1424,7 @@ class App(tk.Tk):
                                                 ultimo_backup = time.time()
 
                                         except Exception as err_ciclo:
+                                            registrar_excecao_log("Loop contínuo (ciclo)", err_ciclo, log_dir=LOGS_DIR)
                                             msg_err_low = str(err_ciclo).lower()
                                             if any(
                                                 k in msg_err_low
@@ -1397,6 +1447,7 @@ class App(tk.Tk):
                     except Exception as err_watchdog:
                         if self.evento_parar.is_set():
                             break
+                        registrar_excecao_log("Loop contínuo (Watchdog)", err_watchdog, log_dir=LOGS_DIR)
                         print(f"[Painel - Watchdog] Falha crítica na sessão do navegador: {err_watchdog}. Reiniciando em 15s...")
 
                     if not self.evento_parar.is_set():
@@ -1656,13 +1707,30 @@ class App(tk.Tk):
         self.after(5000, self._agendar_metricas)
 
     def _processar_fila_logs(self):
+        inseriu = False
         while not self.fila_logs.empty():
             try:
                 texto = self.fila_logs.get_nowait()
-                self.txt_logs.insert(tk.END, texto)
-                self.txt_logs.see(tk.END)
+                for parte in str(texto).splitlines(keepends=True):
+                    sev = classificar_severidade_linha(parte)
+                    if sev == "normal":
+                        self.txt_logs.insert(tk.END, parte)
+                    else:
+                        self.txt_logs.insert(tk.END, parte, sev)
+                inseriu = True
             except queue.Empty:
                 break
+
+        if inseriu:
+            try:
+                total_linhas = int(self.txt_logs.index("end-1c").split(".")[0])
+                if total_linhas > 1500:
+                    excesso = total_linhas - 1500
+                    self.txt_logs.delete("1.0", f"{excesso + 1}.0")
+            except Exception:
+                pass
+            self.txt_logs.see(tk.END)
+
         self.after(100, self._processar_fila_logs)
 
     def _salvar_configuracoes_interface(self):

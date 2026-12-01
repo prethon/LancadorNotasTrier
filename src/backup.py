@@ -3,7 +3,7 @@ import shutil
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from .config import BASE_DIR, DATA_DIR, REPORTS_DIR, BACKUP_ESPELHO_DIR
+from .config import BASE_DIR, DATA_DIR, LOGS_DIR, REPORTS_DIR, BACKUP_ESPELHO_DIR
 
 BACKUPS_DIR = BASE_DIR / "backups"
 BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -36,6 +36,16 @@ def executar_backup(max_backups: int = 15) -> str:
             checkpoint = DATA_DIR / "whatsapp_checkpoint.json"
             if checkpoint.exists():
                 zipf.write(checkpoint, arcname="whatsapp_checkpoint.json")
+
+            # 4. Logs recentes de erros (até 10 arquivos mais novos)
+            if LOGS_DIR.exists():
+                logs_erros = sorted(
+                    LOGS_DIR.glob("erros_*.log"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for arq_err in logs_erros[:10]:
+                    zipf.write(arq_err, arcname=f"logs/{arq_err.name}")
 
         print(f"[Backup] 💾 Backup de segurança gerado com sucesso: backups/{nome_zip}")
 

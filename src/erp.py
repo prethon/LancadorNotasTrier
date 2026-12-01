@@ -12,6 +12,7 @@ from .config import (
     MODO_TESTE,
 )
 from .database import atualizar_status_nota, registrar_falha_lancamento, obter_nota_por_id
+from .diagnostics import registrar_excecao_log, salvar_screenshot_diagnostico
 from .reporter import (
     registrar_nota_lancada,
     registrar_duplicidade,
@@ -765,6 +766,7 @@ class ERPLancador:
         except Exception as e:
             mensagem_erro = f"Exceção durante lançamento: {str(e)}"
             print(f"[ERP - Erro] {mensagem_erro}")
+            registrar_excecao_log(f"ERP lancar_nota NF {numero_nota}", e)
             res_falha = self._registrar_falha_segura(
                 id_unico,
                 numero_nota,
@@ -1368,6 +1370,13 @@ class ERPLancador:
             return self.page.get_by_role("button", name="Submit").count() > 0
         except Exception as err:
             print(f"[ERP - Aviso] Falha ao verificar NF {numero_nota} em Importadas: {err}")
+            registrar_excecao_log(f"ERP verificar_nota_ja_importada NF {numero_nota}", err)
+            salvar_screenshot_diagnostico(
+                self.page,
+                f"erp_conferencia_{numero_nota}",
+                diretorio=ERROS_PRINTS_DIR,
+                rotulo_log="ERP",
+            )
             return None
         finally:
             try:
@@ -1423,28 +1432,13 @@ class ERPLancador:
 
     def _salvar_screenshot_erro(self, numero_nota: str, max_prints: int = 50) -> None:
         """Captura screenshot da tela do ERP no erro definitivo para facilitar diagnóstico."""
-        try:
-            if not self.page or self.page.is_closed():
-                return
-            ERROS_PRINTS_DIR.mkdir(parents=True, exist_ok=True)
-            num_limpo = re.sub(r"[^\w-]", "_", str(numero_nota))
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            caminho = ERROS_PRINTS_DIR / f"nf_{num_limpo}_{ts}.png"
-            self.page.screenshot(path=str(caminho), full_page=False)
-            print(f"[ERP - Evidência] Print do erro salvo em: reports/erros_prints/{caminho.name}")
-
-            prints = sorted(
-                ERROS_PRINTS_DIR.glob("nf_*.png"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for antigo in prints[max_prints:]:
-                try:
-                    antigo.unlink()
-                except Exception:
-                    pass
-        except Exception as err_print:
-            print(f"[ERP - Aviso] Não foi possível salvar print do erro: {err_print}")
+        salvar_screenshot_diagnostico(
+            self.page,
+            identificador=f"nf_{numero_nota}",
+            diretorio=ERROS_PRINTS_DIR,
+            max_prints=max_prints,
+            rotulo_log="ERP",
+        )
 
     def _marcar_duplicidade(self, id_unico: str, numero_nota: str, origem: str, msg: str) -> Dict[str, Any]:
         print(f"[ERP - Duplicidade] {msg}")
