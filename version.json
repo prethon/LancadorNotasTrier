@@ -1,5 +1,5 @@
 {
-  "versao": "1.2.35",
+  "versao": "1.2.36",
   "data_lancamento": "2026-12-02",
-  "descricao": "Atualização automática: app.py"
+  "descricao": "Atualização automática: .gitignore, app.py, src/config.py"
 }

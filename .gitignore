@@ -35,9 +35,10 @@ reports/
 backups/
 *.zip
 
-# Sistema operacional e IDEs
+# Sistema operacional, IDEs e regras locais do assistente
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 *.log
+GEMINI.md

@@ -30,6 +30,9 @@ from src.config import (
     ERP_USUARIO,
     ERP_SENHA,
     WHATSAPP_ALERTA,
+    WHATSAPP_ALERTAS_REGRAS,
+    TIPOS_ALERTA_WHATSAPP,
+    CHAVES_TIPOS_ALERTA,
     WHATSAPP_CHAT_ALVO,
     WHATSAPP_IGNORAR,
     EMAIL_SMTP_HOST,
@@ -37,6 +40,10 @@ from src.config import (
     EMAIL_REMETENTE,
     EMAIL_SENHA,
     EMAIL_DESTINATARIO,
+    parsear_regras_alertas,
+    serializar_regras_alertas,
+    obter_destinos_por_tipo_alerta,
+    formatar_resumo_regras_alertas,
     salvar_env,
 )
 import src.database as db_mod
@@ -260,14 +267,16 @@ class App(tk.Tk):
         self.var_erp_senha = tk.StringVar(value=ERP_SENHA)
         self.mostrar_senha = False
 
-        # Variável para Notificações e Exclusões no WhatsApp
-        self.var_whatsapp_alerta = tk.StringVar(value=WHATSAPP_ALERTA)
+        # Variáveis para Notificações (múltiplos destinatários e filtros) e Exclusões no WhatsApp
+        self._regras_alerta_lock = threading.Lock()
+        self._regras_alerta_cache = parsear_regras_alertas(WHATSAPP_ALERTAS_REGRAS, WHATSAPP_ALERTA)
+        self.var_whatsapp_alerta_resumo = tk.StringVar(
+            value=formatar_resumo_regras_alertas(self._regras_alerta_cache)
+        )
         self.var_whatsapp_chat = tk.StringVar(value=WHATSAPP_CHAT_ALVO)
         self.var_whatsapp_ignorar = tk.StringVar(value=WHATSAPP_IGNORAR)
-        self._alerta_cache = WHATSAPP_ALERTA
         self._chat_alvo_cache = WHATSAPP_CHAT_ALVO
         self._ignorar_cache = WHATSAPP_IGNORAR
-        self.var_whatsapp_alerta.trace_add("write", lambda *_: setattr(self, "_alerta_cache", self.var_whatsapp_alerta.get().strip()))
         self.var_whatsapp_chat.trace_add("write", lambda *_: setattr(self, "_chat_alvo_cache", self.var_whatsapp_chat.get().strip()))
         self.var_whatsapp_ignorar.trace_add("write", lambda *_: setattr(self, "_ignorar_cache", self.var_whatsapp_ignorar.get().strip()))
 
@@ -748,11 +757,28 @@ class App(tk.Tk):
         frame_z1 = ttk.Frame(frame_zap)
         frame_z1.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(frame_z1, text="WhatsApp Alertas:", width=17).pack(side=tk.LEFT)
-        ent_zap_alerta = ttk.Entry(frame_z1, textvariable=self.var_whatsapp_alerta, width=24, font=("Menlo", 9))
-        ent_zap_alerta.pack(side=tk.LEFT, padx=(0, 14))
+        ent_zap_alerta = ttk.Entry(
+            frame_z1,
+            textvariable=self.var_whatsapp_alerta_resumo,
+            width=28,
+            font=("Menlo", 9),
+            state="readonly",
+        )
+        ent_zap_alerta.pack(side=tk.LEFT, padx=(0, 6))
         self._tip(
             ent_zap_alerta,
-            "Número com DDI+DDD (ex: 5599984152031) ou nome exato do contato que receberá alertas e o relatório periódico.",
+            "Resumo dos destinatários configurados para alertas e relatório periódico.\nUse o botão ao lado para adicionar múltiplos números e escolher os tipos de alerta.",
+        )
+
+        btn_config_alertas = ttk.Button(
+            frame_z1,
+            text="⚙️ Configurar...",
+            command=self._abrir_gerenciador_alertas_whatsapp,
+        )
+        btn_config_alertas.pack(side=tk.LEFT, padx=(0, 12))
+        self._tip(
+            btn_config_alertas,
+            "Adicione um ou mais números/contatos e marque exatamente quais alertas cada um recebe.",
         )
 
         ttk.Label(frame_z1, text="Grupo Exclusivo:").pack(side=tk.LEFT, padx=(0, 4))
@@ -896,7 +922,6 @@ class App(tk.Tk):
             ent_url,
             ent_user,
             self.ent_pass,
-            ent_zap_alerta,
             ent_zap_grupo,
             ent_zap_ignorar,
             ent_email_host,
@@ -1040,6 +1065,205 @@ class App(tk.Tk):
         if pasta:
             self.var_backup_espelho.set(pasta)
             self._salvar_configuracoes_interface()
+
+    def _obter_regras_alerta_atual(self) -> list:
+        """Retorna cópia thread-safe das regras de destinatários de alerta."""
+        with self._regras_alerta_lock:
+            return [dict(r, tipos=list(r.get("tipos") or [])) for r in self._regras_alerta_cache]
+
+    def _definir_regras_alerta(self, novas_regras: list) -> None:
+        """Atualiza em memória o cache de alertas e o resumo exibido na interface."""
+        regras_limpas = parsear_regras_alertas(serializar_regras_alertas(novas_regras))
+        with self._regras_alerta_lock:
+            self._regras_alerta_cache = regras_limpas
+        self.var_whatsapp_alerta_resumo.set(formatar_resumo_regras_alertas(regras_limpas))
+
+    def _abrir_gerenciador_alertas_whatsapp(self):
+        """Abre janela para gerenciar múltiplos números e tipos de alertas individuais."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Destinatários e Tipos de Alertas — WhatsApp")
+        dlg.geometry("760x490")
+        dlg.minsize(660, 440)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        self.update_idletasks()
+        x = self.winfo_rootx() + max(20, (self.winfo_width() - 760) // 2)
+        y = self.winfo_rooty() + max(20, (self.winfo_height() - 490) // 2)
+        dlg.geometry(f"+{x}+{y}")
+
+        regras_edicao = self._obter_regras_alerta_atual()
+        indice_edicao = [None]
+        mapa_titulos = {chave: titulo for chave, titulo, _ in TIPOS_ALERTA_WHATSAPP}
+
+        container = ttk.Frame(dlg, padding=12)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        # 1. Formulário Adicionar / Editar
+        frame_form = ttk.LabelFrame(container, text=" Adicionar ou Editar Destinatário ", padding=10)
+        frame_form.pack(fill=tk.X, pady=(0, 8))
+
+        row_top = ttk.Frame(frame_form)
+        row_top.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(row_top, text="Número ou Contato:").pack(side=tk.LEFT, padx=(0, 6))
+        var_dest = tk.StringVar()
+        ent_dest = ttk.Entry(row_top, textvariable=var_dest, width=30, font=("Menlo", 10))
+        ent_dest.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        self._tip(ent_dest, "Digite o número com DDI+DDD (ex: 5599984152031) ou nome exato do contato/grupo no WhatsApp.")
+
+        var_ativo = tk.BooleanVar(value=True)
+        chk_ativo = ttk.Checkbutton(row_top, text="Ativo", variable=var_ativo)
+        chk_ativo.pack(side=tk.LEFT, padx=(0, 10))
+
+        frame_checks_hdr = ttk.Frame(frame_form)
+        frame_checks_hdr.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(frame_checks_hdr, text="Quais alertas este contato deve receber:").pack(side=tk.LEFT)
+
+        var_tipos = {chave: tk.BooleanVar(value=True) for chave, _, _ in TIPOS_ALERTA_WHATSAPP}
+
+        def marcar_todos(estado: bool):
+            for v in var_tipos.values():
+                v.set(estado)
+
+        ttk.Button(frame_checks_hdr, text="Desmarcar Todos", command=lambda: marcar_todos(False)).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(frame_checks_hdr, text="Marcar Todos", command=lambda: marcar_todos(True)).pack(side=tk.RIGHT)
+
+        frame_checks = ttk.Frame(frame_form)
+        frame_checks.pack(fill=tk.X, pady=(2, 6))
+        for idx, (chave, titulo, desc) in enumerate(TIPOS_ALERTA_WHATSAPP):
+            chk = ttk.Checkbutton(frame_checks, text=titulo, variable=var_tipos[chave])
+            chk.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 18), pady=2)
+            self._tip(chk, desc)
+
+        def limpar_formulario():
+            indice_edicao[0] = None
+            var_dest.set("")
+            var_ativo.set(True)
+            marcar_todos(True)
+            for item in tree.selection():
+                tree.selection_remove(item)
+            ent_dest.focus_set()
+
+        def atualizar_tabela():
+            tree.delete(*tree.get_children())
+            for i, regra in enumerate(regras_edicao):
+                tipos = regra.get("tipos") or []
+                if len(tipos) == len(CHAVES_TIPOS_ALERTA):
+                    desc_tipos = f"Todos ({len(tipos)}/{len(CHAVES_TIPOS_ALERTA)})"
+                elif not tipos:
+                    desc_tipos = "Nenhum selecionado"
+                else:
+                    desc_tipos = ", ".join(mapa_titulos.get(k, k) for k in tipos)
+                status_txt = "Ativo" if regra.get("ativo", True) else "Pausado"
+                tree.insert("", tk.END, iid=str(i), values=(regra["destino"], status_txt, desc_tipos))
+
+        def aplicar_formulario(silencioso: bool = False) -> bool:
+            destino = var_dest.get().strip()
+            if not destino:
+                if not silencioso:
+                    messagebox.showwarning("Campo Vazio", "Informe o número com DDI+DDD ou o nome do contato.", parent=dlg)
+                return False
+
+            tipos_sel = [k for k in CHAVES_TIPOS_ALERTA if var_tipos[k].get()]
+            if var_ativo.get() and not tipos_sel:
+                messagebox.showwarning(
+                    "Nenhum Alerta Marcado",
+                    "Marque pelo menos um tipo de alerta para este destinatário (ou desmarque 'Ativo' para pausá-lo).",
+                    parent=dlg,
+                )
+                return False
+
+            novo_item = {"destino": destino, "ativo": bool(var_ativo.get()), "tipos": tipos_sel}
+            idx_dup = next(
+                (i for i, r in enumerate(regras_edicao) if r["destino"].strip().lower() == destino.lower()),
+                None,
+            )
+
+            idx_atual = indice_edicao[0]
+            if idx_atual is not None and 0 <= idx_atual < len(regras_edicao):
+                if idx_dup is not None and idx_dup != idx_atual:
+                    messagebox.showwarning("Contato Duplicado", f"O contato '{destino}' já está na lista.", parent=dlg)
+                    return False
+                regras_edicao[idx_atual] = novo_item
+            elif idx_dup is not None:
+                regras_edicao[idx_dup] = novo_item
+            else:
+                regras_edicao.append(novo_item)
+
+            atualizar_tabela()
+            limpar_formulario()
+            return True
+
+        ttk.Button(row_top, text="Limpar", command=limpar_formulario).pack(side=tk.RIGHT)
+        ttk.Button(row_top, text="➕ Adicionar / Atualizar", command=aplicar_formulario).pack(side=tk.RIGHT, padx=(0, 6))
+
+        # 2. Lista de destinatários configurados
+        frame_lista = ttk.LabelFrame(container, text=" Destinatários Configurados (clique em um item para editar) ", padding=8)
+        frame_lista.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        cols = ("destino", "status", "alertas")
+        tree = ttk.Treeview(frame_lista, columns=cols, show="headings", height=6, selectmode="browse")
+        tree.heading("destino", text="Número / Contato")
+        tree.heading("status", text="Status")
+        tree.heading("alertas", text="Alertas Recebidos")
+        tree.column("destino", width=180, minwidth=120)
+        tree.column("status", width=80, minwidth=70, anchor="center")
+        tree.column("alertas", width=430, minwidth=200)
+
+        scroll = ttk.Scrollbar(frame_lista, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def ao_selecionar(_event=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            if not (0 <= idx < len(regras_edicao)):
+                return
+            regra = regras_edicao[idx]
+            indice_edicao[0] = idx
+            var_dest.set(regra["destino"])
+            var_ativo.set(bool(regra.get("ativo", True)))
+            tipos_item = set(regra.get("tipos") or [])
+            for k, v in var_tipos.items():
+                v.set(k in tipos_item)
+
+        tree.bind("<<TreeviewSelect>>", ao_selecionar)
+
+        def remover_selecionado():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Seleção", "Selecione um destinatário na tabela para remover.", parent=dlg)
+                return
+            idx = int(sel[0])
+            if 0 <= idx < len(regras_edicao):
+                regras_edicao.pop(idx)
+                atualizar_tabela()
+                limpar_formulario()
+
+        # 3. Rodapé de ações
+        frame_rodape = ttk.Frame(container)
+        frame_rodape.pack(fill=tk.X)
+
+        ttk.Button(frame_rodape, text="🗑️ Remover Selecionado", command=remover_selecionado).pack(side=tk.LEFT)
+
+        def salvar_e_fechar():
+            if var_dest.get().strip():
+                if not aplicar_formulario(silencioso=True):
+                    return
+            self._definir_regras_alerta(regras_edicao)
+            self._salvar_configuracoes_interface()
+            print(f"[Painel] Alertas WhatsApp configurados: {self.var_whatsapp_alerta_resumo.get()}")
+            dlg.destroy()
+
+        ttk.Button(frame_rodape, text="💾 Salvar e Aplicar", command=salvar_e_fechar).pack(side=tk.RIGHT)
+        ttk.Button(frame_rodape, text="Cancelar", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
+        atualizar_tabela()
+        ent_dest.focus_set()
 
     def _enviar_email_emergencia(
         self,
@@ -1556,13 +1780,13 @@ class App(tk.Tk):
         senha = self.var_erp_senha.get().strip()
         limite_inicial = self._obter_int_seguro(self.var_limite_notas, LIMITE_NOTAS_POR_EXECUCAO)
         intervalo_inicial = self._obter_int_seguro(self.var_intervalo, INTERVALO_MONITORAMENTO_SEGUNDOS)
-        num_alerta_inicial = self.var_whatsapp_alerta.get().strip()
+        regras_alerta_inicial = self._obter_regras_alerta_atual()
         headless = not self.var_modo_teste.get()
 
         def loop_continuo():
             limite = limite_inicial
             intervalo = intervalo_inicial
-            num_alerta = num_alerta_inicial
+            regras_alerta = regras_alerta_inicial
             min_conc = self._intervalo_conciliacao_cache
             min_rel = self._intervalo_relatorio_cache
             desc_conc = f"{min_conc} min" if min_conc > 0 else "Desativado"
@@ -1570,8 +1794,8 @@ class App(tk.Tk):
             print(f"[Painel] Iniciando monitoramento contínuo em tempo real...")
             print(f"[Painel] Central ERP: {url} | Intervalo: {intervalo}s | Navegador: {'Oculto' if headless else 'Visível'}")
             print(f"[Painel] Temporizadores: Conferência = {desc_conc} | Relatório WhatsApp = {desc_rel}")
-            if num_alerta:
-                print(f"[Painel] Notificações ativas para o WhatsApp: {num_alerta}")
+            if any(r.get("ativo", True) for r in regras_alerta):
+                print(f"[Painel] Notificações ativas no WhatsApp: {formatar_resumo_regras_alertas(regras_alerta)}")
 
             backup_inicial_feito = False
             ultimo_backup = time.time()
@@ -1644,7 +1868,7 @@ class App(tk.Tk):
                                             # Atualiza filtros e parâmetros em tempo real de forma thread-safe
                                             zap.chats_ignorar = self._ignorar_cache
                                             zap.chat_alvo = self._chat_alvo_cache
-                                            num_alerta = self._alerta_cache
+                                            regras_alerta = self._obter_regras_alerta_atual()
                                             limite = max(1, int(self._limite_cache))
                                             intervalo = max(1, int(self._intervalo_cache))
 
@@ -1726,7 +1950,7 @@ class App(tk.Tk):
                                                                 )
 
                                                     # Dispara alerta de inconsistência/boleto se configurado
-                                                    self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
+                                                    self._enviar_alertas_whatsapp(zap, regras_alerta, res, num, origem)
 
                                             # Conferência automática e relatório periódico configuráveis (em minutos; 0 = desativado)
                                             agora_ts = time.time()
@@ -1742,7 +1966,7 @@ class App(tk.Tk):
 
                                             if eh_hora_relatorio:
                                                 self.heartbeat.pulsar("relatorio_horario")
-                                                self._enviar_relatorio_horario_whatsapp(zap, num_alerta)
+                                                self._enviar_relatorio_horario_whatsapp(zap, regras_alerta)
                                                 ultimo_relatorio_horario = time.time()
 
                                             # Backup automático e compactação WAL periódicos a cada 6 horas
@@ -1824,7 +2048,7 @@ class App(tk.Tk):
         user = self.var_erp_usuario.get().strip()
         senha = self.var_erp_senha.get().strip()
         limite = self._obter_int_seguro(self.var_limite_notas, LIMITE_NOTAS_POR_EXECUCAO)
-        num_alerta = self.var_whatsapp_alerta.get().strip()
+        regras_alerta = self._obter_regras_alerta_atual()
         headless = not self.var_modo_teste.get()
         ignorar = self._ignorar_cache
         chat_alvo = self._chat_alvo_cache
@@ -1866,7 +2090,7 @@ class App(tk.Tk):
                                         zap.responder_mensagem_nota(nota["numero_nota"], msg_grupo, origem_contato=chat_reacao)
                                     except Exception as e:
                                         print(f"[WhatsApp] Aviso ao responder NF {nota['numero_nota']} no chat: {e}")
-                            self._enviar_alertas_whatsapp(zap, num_alerta, res, nota["numero_nota"], nota["origem_contato"])
+                            self._enviar_alertas_whatsapp(zap, regras_alerta, res, nota["numero_nota"], nota["origem_contato"])
             print("[Painel] Ciclo concluído com sucesso.")
 
         self._iniciar_tarefa(ciclo, "Executando Ciclo Único...")
@@ -1993,44 +2217,45 @@ class App(tk.Tk):
             else:
                 registrar_tentativa_pendencia_whatsapp(item_id)
 
-    def _enviar_alertas_whatsapp(self, zap, num_alerta: str, res: dict, num: str, origem: str) -> None:
-        """Envia alertas no WhatsApp para inconsistências e notas inexistentes."""
-        if not num_alerta:
+    def _normalizar_regras_para_envio(self, regras_ou_destino=None) -> list:
+        """Aceita lista de regras, string legada ou None (usa regras atuais)."""
+        if regras_ou_destino is None:
+            return self._obter_regras_alerta_atual()
+        if isinstance(regras_ou_destino, str):
+            return parsear_regras_alertas("", regras_ou_destino)
+        if isinstance(regras_ou_destino, list):
+            return regras_ou_destino
+        return []
+
+    def _enviar_alertas_whatsapp(self, zap, regras_ou_destino, res: dict, num: str, origem: str) -> None:
+        """Envia alertas no WhatsApp para os destinatários inscritos em cada tipo de ocorrência."""
+        regras = self._normalizar_regras_para_envio(regras_ou_destino)
+        if not regras:
             return
+
         st = res.get("status", "")
-        if st == "produto_sem_cadastro":
-            self._despachar_alerta_ou_enfileirar(
-                zap,
-                num_alerta,
-                f"⚠️ *Alerta Lançador de Notas*\nA *NF {num}* possui produtos pendentes de cadastro no ERP!\nOrigem: {origem}",
-            )
-        elif st == "medicamento_controlado":
-            self._despachar_alerta_ou_enfileirar(
-                zap,
-                num_alerta,
-                f"💊 *Alerta Medicamento Controlado*\nA *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\nOrigem: {origem}",
-            )
-        elif st == "nota_inexistente":
-            self._despachar_alerta_ou_enfileirar(
-                zap,
-                num_alerta,
-                f"🔎 *Alerta Nota Inexistente*\nA *NF {num}* não existe no ERP (não apareceu no filtro ao digitar)!\nOrigem: {origem}",
-            )
-        elif st == "erro":
+        mensagens_por_tipo = {
+            "produto_sem_cadastro": f"⚠️ *Alerta Lançador de Notas*\nA *NF {num}* possui produtos pendentes de cadastro no ERP!\nOrigem: {origem}",
+            "medicamento_controlado": f"💊 *Alerta Medicamento Controlado*\nA *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\nOrigem: {origem}",
+            "nota_inexistente": f"🔎 *Alerta Nota Inexistente*\nA *NF {num}* não existe no ERP (não apareceu no filtro ao digitar)!\nOrigem: {origem}",
+        }
+        if st == "erro":
             detalhe = " ".join(str(res.get("mensagem", "Erro inesperado")).split())[:180]
-            self._despachar_alerta_ou_enfileirar(
-                zap,
-                num_alerta,
-                f"❌ *Alerta de Erro no Lançamento*\nA *NF {num}* caiu em Outros Erros!\nMotivo: {detalhe}\nOrigem: {origem}",
+            mensagens_por_tipo["erro"] = (
+                f"❌ *Alerta de Erro no Lançamento*\nA *NF {num}* caiu em Outros Erros!\nMotivo: {detalhe}\nOrigem: {origem}"
             )
+
+        if st in mensagens_por_tipo:
+            msg_st = mensagens_por_tipo[st]
+            for destino in obter_destinos_por_tipo_alerta(regras, st):
+                self._despachar_alerta_ou_enfileirar(zap, destino, msg_st)
+
         fin = res.get("financeiro", {})
         if fin.get("divergencia"):
             dif = fin.get("diferenca", 0.0)
-            self._despachar_alerta_ou_enfileirar(
-                zap,
-                num_alerta,
-                f"💰 *Alerta Boleto Divergente*\nA *NF {num}* tem boleto R$ {dif:.2f} maior que a nota!\nOrigem: {origem}",
-            )
+            msg_div = f"💰 *Alerta Boleto Divergente*\nA *NF {num}* tem boleto R$ {dif:.2f} maior que a nota!\nOrigem: {origem}"
+            for destino in obter_destinos_por_tipo_alerta(regras, "boleto_divergente"):
+                self._despachar_alerta_ou_enfileirar(zap, destino, msg_div)
 
     def _montar_mensagem_relatorio_horario(self) -> Optional[str]:
         """Monta o resumo horário de pendências (s/ Cadastro, Erros, Duplicadas, s/ Boleto e Divergentes)."""
@@ -2077,18 +2302,22 @@ class App(tk.Tk):
         hora = datetime.now().strftime("%H:%M")
         return f"📊 *Relatório Horário — Lançador de Notas* ({hora})\n\n" + "\n\n".join(secoes)
 
-    def _enviar_relatorio_horario_whatsapp(self, zap, num_alerta: str) -> bool:
-        """Envia o resumo horário consolidado para o WhatsApp de alertas caso haja pendências."""
-        if not num_alerta:
+    def _enviar_relatorio_horario_whatsapp(self, zap, regras_ou_destino=None) -> bool:
+        """Envia o resumo horário consolidado para os contatos inscritos em 'relatorio_horario'."""
+        regras = self._normalizar_regras_para_envio(regras_ou_destino)
+        destinos = obter_destinos_por_tipo_alerta(regras, "relatorio_horario")
+        if not destinos:
             return False
         try:
             msg = self._montar_mensagem_relatorio_horario()
             if not msg:
                 return False
-            enviado = self._despachar_alerta_ou_enfileirar(zap, num_alerta, msg)
-            if enviado:
-                print(f"[WhatsApp - Relatório Horário] Resumo enviado para '{num_alerta}'.")
-            return bool(enviado)
+            algum_enviado = False
+            for destino in destinos:
+                if self._despachar_alerta_ou_enfileirar(zap, destino, msg):
+                    algum_enviado = True
+                    print(f"[WhatsApp - Relatório Horário] Resumo enviado para '{destino}'.")
+            return algum_enviado
         except Exception as err:
             print(f"[WhatsApp - Relatório Horário] Aviso ao enviar resumo: {err}")
             return False
@@ -2176,11 +2405,14 @@ class App(tk.Tk):
     def _salvar_configuracoes_interface(self):
         """Grava no .env as credenciais e parâmetros digitados na interface."""
         try:
+            regras = self._obter_regras_alerta_atual()
+            legado_ativos = ", ".join(r["destino"] for r in regras if r.get("ativo", True))
             dados = {
                 "ERP_URL": self.var_erp_url.get().strip(),
                 "ERP_USUARIO": self.var_erp_usuario.get().strip(),
                 "ERP_SENHA": self.var_erp_senha.get().strip(),
-                "WHATSAPP_ALERTA": self.var_whatsapp_alerta.get().strip(),
+                "WHATSAPP_ALERTA": legado_ativos,
+                "WHATSAPP_ALERTAS_REGRAS": serializar_regras_alertas(regras),
                 "WHATSAPP_CHAT_ALVO": self.var_whatsapp_chat.get().strip(),
                 "WHATSAPP_IGNORAR": self.var_whatsapp_ignorar.get().strip(),
                 "MODO_TESTE": "true" if self.var_modo_teste.get() else "false",
