@@ -1554,12 +1554,15 @@ class App(tk.Tk):
         url = self.var_erp_url.get().strip()
         user = self.var_erp_usuario.get().strip()
         senha = self.var_erp_senha.get().strip()
-        limite = self._obter_int_seguro(self.var_limite_notas, LIMITE_NOTAS_POR_EXECUCAO)
-        intervalo = self._obter_int_seguro(self.var_intervalo, INTERVALO_MONITORAMENTO_SEGUNDOS)
-        num_alerta = self.var_whatsapp_alerta.get().strip()
+        limite_inicial = self._obter_int_seguro(self.var_limite_notas, LIMITE_NOTAS_POR_EXECUCAO)
+        intervalo_inicial = self._obter_int_seguro(self.var_intervalo, INTERVALO_MONITORAMENTO_SEGUNDOS)
+        num_alerta_inicial = self.var_whatsapp_alerta.get().strip()
         headless = not self.var_modo_teste.get()
 
         def loop_continuo():
+            limite = limite_inicial
+            intervalo = intervalo_inicial
+            num_alerta = num_alerta_inicial
             min_conc = self._intervalo_conciliacao_cache
             min_rel = self._intervalo_relatorio_cache
             desc_conc = f"{min_conc} min" if min_conc > 0 else "Desativado"

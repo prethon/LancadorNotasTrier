@@ -1,5 +1,5 @@
 {
-  "versao": "1.2.34",
+  "versao": "1.2.35",
   "data_lancamento": "2026-12-02",
-  "descricao": "Atualização automática: app.py, instalar_autoinicio_windows.bat, src/config.py, src/database.py (+3)"
+  "descricao": "Atualização automática: app.py"
 }
