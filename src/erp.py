@@ -615,40 +615,45 @@ class ERPLancador:
             self.page.get_by_role("button", name="Importar [F2]").first.click()
 
             # Aguarda até 25s pelo carregamento completo do iframe/modal interno (ou interrompe se surgir alerta nativo)
+            sinais_etapa_importacao = (
+                "CONTINUAR [F2]",
+                "ABORTAR IMPORTA",
+                "NOTAS IMPORTADAS",
+                "NOTAS NÃO IMPORTADAS",
+                "NOTAS NAO IMPORTADAS",
+                "CADASTRO DE PRODUTOS",
+                "RESUMO DA IMPORTA",
+                "REGISTROS MS/LOTE",
+                "LANÇAMENTO CONTAS A PAGAR",
+                "LANCAMENTO CONTAS A PAGAR",
+                "OBSERVAÇÕES DA NOTA",
+                "OBSERVACOES DA NOTA",
+            )
             for _ in range(50):
                 if self.dialog_mensagem:
                     break
                 pronto = False
-                qtd_iframes = self.page.locator("iframe").count()
-                if qtd_iframes > 0:
-                    for idx_f in range(qtd_iframes - 1, -1, -1):
-                        try:
-                            fr = self.page.frame_locator("iframe").nth(idx_f)
-                            if fr.get_by_role("button", name="Continuar [F2]").count() > 0:
-                                pronto = True
-                                break
-                            if fr.get_by_role("button", name=re.compile(r"Abortar\s+importa", re.IGNORECASE)).count() > 0:
-                                pronto = True
-                                break
-                            if fr.locator("body").count() > 0 and len(fr.locator("body").inner_text(timeout=500).strip()) > 20:
-                                pronto = True
-                                break
-                        except Exception:
-                            pass
-                if not pronto and self._modal_visivel_aberto(incluir_iframe=False):
-                    try:
-                        txt_modal = self.page.locator("div.modal_container").first.inner_text(timeout=500).strip()
-                        if len(txt_modal) > 20 or self._texto_indica_ms_lote(txt_modal):
-                            pronto = True
-                    except Exception:
-                        pass
+                if self._encontrar_e_clicar_continuar(apenas_verificar=True):
+                    pronto = True
+                if not pronto:
+                    txt_atual_up = self._coletar_textos_tela_e_iframes().upper()
+                    if (
+                        self._texto_indica_ms_lote(txt_atual_up)
+                        or self._texto_indica_contas_a_pagar(txt_atual_up)
+                        or any(s in txt_atual_up for s in sinais_etapa_importacao)
+                    ):
+                        pronto = True
                 if pronto:
                     break
                 time.sleep(0.5)
 
             # 7. Lê o Resumo/Modal de Importação ANTES de clicar em Continuar [F2] (captura rejeições e MS/Lote imediatos)
             importacao_confirmada_antes = False
-            if self.page.locator("iframe").count() > 0 or self._modal_visivel_aberto(incluir_iframe=True):
+            if (
+                self.page.locator("iframe").count() > 0
+                or self._modal_visivel_aberto(incluir_iframe=True)
+                or self._encontrar_e_clicar_continuar(apenas_verificar=True)
+            ):
                 print("[ERP] Processando quadro/modal interno de importação...")
                 estado_antes = self._inspecionar_estado_importacao(max_tentativas=4, espera_s=0.6)
                 rejeicao_antes = self._tratar_rejeicao_importacao(estado_antes, id_unico, numero_nota, origem_contato)
@@ -658,21 +663,17 @@ class ERPLancador:
 
                 try:
                     clicou_continuar = False
-                    for idx_f in range(self.page.locator("iframe").count() - 1, -1, -1):
-                        frame = self.page.frame_locator("iframe").nth(idx_f)
-                        btn_continuar = frame.get_by_role("button", name="Continuar [F2]")
-                        if btn_continuar.count() > 0 and btn_continuar.first.is_visible():
-                            print("[ERP] Clicando em Continuar [F2] no iframe...")
-                            btn_continuar.first.click(timeout=10000)
-                            time.sleep(2)
+                    for _ in range(5):
+                        if self._encontrar_e_clicar_continuar(apenas_verificar=False):
+                            print("[ERP] Clicando em Continuar [F2] no quadro de importação...")
                             clicou_continuar = True
-                            break
-                    if not clicou_continuar:
-                        btn_continuar_pg = self.page.get_by_role("button", name="Continuar [F2]")
-                        if btn_continuar_pg.count() > 0 and btn_continuar_pg.first.is_visible():
-                            print("[ERP] Clicando em Continuar [F2] no modal...")
-                            btn_continuar_pg.first.click(timeout=10000)
                             time.sleep(2)
+                            break
+                        if not self._modal_visivel_aberto(incluir_iframe=True):
+                            break
+                        time.sleep(0.5)
+                    if not clicou_continuar and self._modal_visivel_aberto(incluir_iframe=True):
+                        print("[ERP - Aviso] Quadro aberto sem conseguir clicar em Continuar [F2] no passo 7.")
                 except Exception as err_frame:
                     print(f"[ERP] Aviso ao processar quadro de importação: {err_frame}")
 
@@ -901,8 +902,120 @@ class ERPLancador:
         except Exception:
             return False
 
+    def _encontrar_e_clicar_continuar(self, apenas_verificar: bool = False) -> bool:
+        """
+        Localiza (e opcionalmente clica) no botão 'Continuar [F2]' em iframes (via Playwright
+        ou contentDocument) ou na página principal. Retorna True se encontrado/clicado.
+        """
+        seletor_cont = (
+            "button:has-text('Continuar'), "
+            "input[type='button'][value*='Continuar'], "
+            "input[type='submit'][value*='Continuar']"
+        )
+
+        def _tentar_escopo(escopo) -> bool:
+            try:
+                cand = escopo.get_by_role("button", name=re.compile(r"Continuar", re.IGNORECASE))
+                if cand.count() == 0:
+                    cand = escopo.locator(seletor_cont)
+                for idx in range(cand.count()):
+                    btn = cand.nth(idx)
+                    if btn.is_visible():
+                        if apenas_verificar:
+                            return True
+                        btn.scroll_into_view_if_needed()
+                        btn.click(timeout=10000)
+                        return True
+            except Exception:
+                pass
+            return False
+
+        # 1. Tenta via frame_locator de todos os iframes (do topo para baixo)
+        try:
+            qtd_ifr = self.page.locator("iframe").count()
+            for idx_f in range(qtd_ifr - 1, -1, -1):
+                if _tentar_escopo(self.page.frame_locator("iframe").nth(idx_f)):
+                    return True
+        except Exception:
+            pass
+
+        # 2. Tenta via page.frames (inclui subframes aninhados)
+        try:
+            frames = list(self.page.frames or [])
+            for f in reversed(frames[1:]):
+                if _tentar_escopo(f):
+                    return True
+        except Exception:
+            pass
+
+        # 3. Tenta direto na página principal (modais sem iframe)
+        if _tentar_escopo(self.page):
+            return True
+
+        # 4. Fallback direto via contentDocument (mesma origem) para botões que o role ARIA não capturou
+        try:
+            achou_dom = self.page.evaluate("""(apenasVerificar) => {
+                function varrer(doc) {
+                    if (!doc) return false;
+                    const ifrs = doc.querySelectorAll('iframe');
+                    for (let i = ifrs.length - 1; i >= 0; i--) {
+                        try {
+                            if (ifrs[i].contentDocument && varrer(ifrs[i].contentDocument)) return true;
+                        } catch (e) {}
+                    }
+                    const btns = doc.querySelectorAll('button, input[type=button], input[type=submit]');
+                    for (const b of btns) {
+                        const r = b.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const txt = ((b.innerText || b.value || '') + '').trim().toLowerCase();
+                        if (txt.includes('continuar')) {
+                            if (!apenasVerificar) b.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return varrer(document);
+            }""", apenas_verificar)
+            if achou_dom is True:
+                return True
+        except Exception:
+            pass
+
+        return False
+
+    def _listar_botoes_visiveis_iframes(self) -> list:
+        """Retorna lista de rótulos dos botões visíveis nos iframes abertos."""
+        try:
+            res = self.page.evaluate("""() => {
+                const res = [];
+                function varrer(doc) {
+                    if (!doc) return;
+                    doc.querySelectorAll('iframe').forEach(ifr => {
+                        try {
+                            if (ifr.contentDocument) varrer(ifr.contentDocument);
+                        } catch (e) {}
+                    });
+                    doc.querySelectorAll('button, input[type=button], input[type=submit]').forEach(b => {
+                        const r = b.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            res.push((b.innerText || b.value || '').trim());
+                        }
+                    });
+                }
+                document.querySelectorAll('iframe').forEach(ifr => {
+                    try {
+                        if (ifr.contentDocument) varrer(ifr.contentDocument);
+                    } catch (e) {}
+                });
+                return res.filter(Boolean);
+            }""")
+            return res if isinstance(res, list) else []
+        except Exception:
+            return []
+
     def _fechar_iframe_ou_sair(self) -> None:
-        """Fecha qualquer modal/iframe aberto (Sair, Fechar, Voltar, Cancelar, OK ou Esc)."""
+        """Fecha qualquer modal/iframe aberto (Sair, Fechar, Voltar, Cancelar, OK, Esc ou Continuar do Resumo)."""
         try:
             seletores_prioritarios = (
                 "button:has-text('Sair'), input[type='button'][value*='Sair'], "
@@ -1003,29 +1116,20 @@ class ERPLancador:
                     self.page.keyboard.press("Escape")
                     time.sleep(0.6)
 
+                # 5. Se for exatamente a tela 'Resumo da Importação' (F6 + Continuar [F2], sem Sair), dispensa via Continuar [F2]
+                if self._modal_visivel_aberto(incluir_iframe=True):
+                    botoes = self._listar_botoes_visiveis_iframes()
+                    tem_f6 = any("RESUMO DA IMPORTA" in b.upper() for b in botoes)
+                    tem_cont = any("CONTINUAR" in b.upper() for b in botoes)
+                    if tem_f6 and tem_cont and self._encontrar_e_clicar_continuar(apenas_verificar=False):
+                        time.sleep(1.0)
+                        if not self._modal_visivel_aberto(incluir_iframe=True):
+                            break
+
             if self._modal_visivel_aberto(incluir_iframe=True):
-                try:
-                    botoes_visiveis = self.page.evaluate("""() => {
-                        const res = [];
-                        document.querySelectorAll('iframe').forEach(ifr => {
-                            try {
-                                const doc = ifr.contentDocument;
-                                if (doc) {
-                                    doc.querySelectorAll('button, input[type=button], input[type=submit]').forEach(b => {
-                                        const r = b.getBoundingClientRect();
-                                        if (r.width > 0 && r.height > 0) {
-                                            res.push((b.innerText || b.value || '').trim());
-                                        }
-                                    });
-                                }
-                            } catch (e) {}
-                        });
-                        return res.filter(Boolean);
-                    }""")
-                    if botoes_visiveis:
-                        print(f"[ERP - Aviso] Modal ainda aberto. Botões visíveis no iframe: {botoes_visiveis}")
-                except Exception:
-                    pass
+                botoes_visiveis = self._listar_botoes_visiveis_iframes()
+                if botoes_visiveis:
+                    print(f"[ERP - Aviso] Modal ainda aberto. Botões visíveis no iframe: {botoes_visiveis}")
         except Exception:
             pass
 
@@ -1092,11 +1196,52 @@ class ERPLancador:
 
     def _coletar_textos_tela_e_iframes(self) -> str:
         """
-        Agrega texto visível de todos os frames (priorizando modais/iframes internos à frente
-        do menu principal), incluindo valores de <textarea> e último alerta nativo.
+        Agrega texto visível de todos os iframes e frames (priorizando modais/iframes internos
+        à frente do menu principal via contentDocument + page.frames), incluindo <textarea>.
         """
         partes = []
-        frames_lidos = False
+
+        # 1. Leitura recursiva via contentDocument (mesma origem) — enxerga iframes mesmo quando page.frames falha
+        try:
+            textos_dom = self.page.evaluate("""() => {
+                const iframesOut = [];
+                function extrairDoc(doc) {
+                    const out = [];
+                    if (doc && doc.body && doc.body.innerText) out.push(doc.body.innerText);
+                    if (doc) {
+                        doc.querySelectorAll('textarea').forEach(el => {
+                            if (el.value && el.value.trim()) out.push(el.value.trim());
+                        });
+                    }
+                    return out.join('\\n').trim();
+                }
+                function varrerIframes(doc) {
+                    if (!doc) return;
+                    const ifrs = doc.querySelectorAll('iframe');
+                    for (let i = ifrs.length - 1; i >= 0; i--) {
+                        try {
+                            const idoc = ifrs[i].contentDocument;
+                            if (idoc) {
+                                varrerIframes(idoc);
+                                const t = extrairDoc(idoc);
+                                if (t) iframesOut.push(t);
+                            }
+                        } catch (e) {}
+                    }
+                }
+                varrerIframes(document);
+                const principal = extrairDoc(document);
+                if (principal) iframesOut.push(principal);
+                return iframesOut;
+            }""")
+            if isinstance(textos_dom, list):
+                for t in textos_dom:
+                    if isinstance(t, str) and t.strip() and t.strip() not in partes:
+                        partes.append(t.strip())
+        except Exception:
+            pass
+
+        # 2. Complementa com self.page.frames (cobre frames cross-origin e mocks)
         try:
             frames = list(self.page.frames or [])
             if frames:
@@ -1111,15 +1256,14 @@ class ERPLancador:
                             });
                             return out.join('\\n');
                         }""")
-                        if txt and txt.strip():
+                        if isinstance(txt, str) and txt.strip() and txt.strip() not in partes:
                             partes.append(txt.strip())
                     except Exception:
                         continue
-                frames_lidos = bool(partes)
         except Exception:
             pass
 
-        if not frames_lidos:
+        if not partes:
             try:
                 total_iframes = self.page.locator("iframe").count()
                 for idx_f in range(total_iframes - 1, -1, -1):
