@@ -56,8 +56,33 @@ class ERPLancador:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.fechar()
 
+    def _fechar_contexto_atual(self) -> None:
+        """Fecha com segurança o contexto Chromium anterior para não deixar processos zumbis."""
+        if self.context is not None:
+            try:
+                self.context.close()
+            except Exception:
+                pass
+            self.context = None
+        self.page = None
+
+    def _fechar_abas_extras(self) -> None:
+        """Fecha eventuais abas/popups extras abertos pelo ERP para poupar RAM."""
+        try:
+            if not self.context or not self.page:
+                return
+            for pg in list(self.context.pages):
+                if pg is not self.page and not pg.is_closed():
+                    try:
+                        pg.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     def iniciar(self) -> None:
         """Inicializa o navegador com perfil persistente para o ERP."""
+        self._fechar_contexto_atual()
         if not self._playwright:
             self._playwright = sync_playwright().start()
 
@@ -65,7 +90,16 @@ class ERPLancador:
             "--disable-blink-features=AutomationControlled",
             "--no-default-browser-check",
             "--disable-infobars",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--mute-audio",
         ]
+        if self.headless:
+            args.append("--disable-gpu")
         user_agent_desktop = (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -102,6 +136,7 @@ class ERPLancador:
                 self.iniciar()
                 return self.login_e_navegar_para_entrada()
 
+            self._fechar_abas_extras()
             url_atual = self.page.url.lower()
 
             # 1. Se foi deslogado (voltou para login.pod ou tela de login inicial visível)

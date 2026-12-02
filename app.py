@@ -1,20 +1,27 @@
 import os
+import gc
 import sys
 import time
 import queue
+import argparse
 import threading
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog
 
 from playwright.sync_api import sync_playwright
 from src.config import (
+    DATA_DIR,
     REPORTS_DIR,
     LOGS_DIR,
+    WHATSAPP_SESSION_DIR,
+    ERP_SESSION_DIR,
+    BACKUP_ESPELHO_DIR,
     MODO_TESTE,
+    AUTO_INICIAR_CONTINUO,
     LIMITE_NOTAS_POR_EXECUCAO,
     INTERVALO_MONITORAMENTO_SEGUNDOS,
     INTERVALO_CONCILIACAO_MINUTOS,
@@ -25,8 +32,14 @@ from src.config import (
     WHATSAPP_ALERTA,
     WHATSAPP_CHAT_ALVO,
     WHATSAPP_IGNORAR,
+    EMAIL_SMTP_HOST,
+    EMAIL_SMTP_PORT,
+    EMAIL_REMETENTE,
+    EMAIL_SENHA,
+    EMAIL_DESTINATARIO,
     salvar_env,
 )
+import src.database as db_mod
 from src.database import (
     init_db,
     obter_resumo_estatisticas,
@@ -38,6 +51,17 @@ from src.database import (
     get_connection,
     reprocessar_erros,
     reabrir_nota_por_numero,
+    compactar_wal,
+    enfileirar_pendencia_whatsapp,
+    obter_pendencias_whatsapp,
+    remover_pendencia_whatsapp,
+    registrar_tentativa_pendencia_whatsapp,
+)
+from src.resilience import (
+    InstanciaUnicaLock,
+    HeartbeatMonitor,
+    NotificadorEmailEmergencia,
+    limpar_cache_chromium_seguro,
 )
 from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada, listar_resumo_relatorio
 from src.erp import ERPLancador
@@ -240,8 +264,10 @@ class App(tk.Tk):
         self.var_whatsapp_alerta = tk.StringVar(value=WHATSAPP_ALERTA)
         self.var_whatsapp_chat = tk.StringVar(value=WHATSAPP_CHAT_ALVO)
         self.var_whatsapp_ignorar = tk.StringVar(value=WHATSAPP_IGNORAR)
+        self._alerta_cache = WHATSAPP_ALERTA
         self._chat_alvo_cache = WHATSAPP_CHAT_ALVO
         self._ignorar_cache = WHATSAPP_IGNORAR
+        self.var_whatsapp_alerta.trace_add("write", lambda *_: setattr(self, "_alerta_cache", self.var_whatsapp_alerta.get().strip()))
         self.var_whatsapp_chat.trace_add("write", lambda *_: setattr(self, "_chat_alvo_cache", self.var_whatsapp_chat.get().strip()))
         self.var_whatsapp_ignorar.trace_add("write", lambda *_: setattr(self, "_ignorar_cache", self.var_whatsapp_ignorar.get().strip()))
 
@@ -250,12 +276,46 @@ class App(tk.Tk):
 
         # Variáveis de Execução
         self.var_modo_teste = tk.BooleanVar(value=MODO_TESTE)
+        self.var_auto_iniciar = tk.BooleanVar(value=AUTO_INICIAR_CONTINUO)
+        self.var_backup_espelho = tk.StringVar(value=BACKUP_ESPELHO_DIR)
         self.var_limite_notas = tk.IntVar(value=LIMITE_NOTAS_POR_EXECUCAO)
         self.var_intervalo = tk.IntVar(value=INTERVALO_MONITORAMENTO_SEGUNDOS)
+        self._limite_cache = max(1, LIMITE_NOTAS_POR_EXECUCAO)
+        self._intervalo_cache = max(1, INTERVALO_MONITORAMENTO_SEGUNDOS)
         self._intervalo_conciliacao_cache = INTERVALO_CONCILIACAO_MINUTOS
         self._intervalo_relatorio_cache = INTERVALO_RELATORIO_MINUTOS
         self.var_intervalo_conciliacao = tk.IntVar(value=INTERVALO_CONCILIACAO_MINUTOS)
         self.var_intervalo_relatorio = tk.IntVar(value=INTERVALO_RELATORIO_MINUTOS)
+
+        # Variáveis e caches thread-safe para E-mail de Emergência (SMTP)
+        self.var_email_host = tk.StringVar(value=EMAIL_SMTP_HOST)
+        self.var_email_porta = tk.IntVar(value=EMAIL_SMTP_PORT)
+        self.var_email_remetente = tk.StringVar(value=EMAIL_REMETENTE)
+        self.var_email_senha = tk.StringVar(value=EMAIL_SENHA)
+        self.var_email_destinatario = tk.StringVar(value=EMAIL_DESTINATARIO)
+        self.mostrar_senha_email = False
+        self._email_host_cache = EMAIL_SMTP_HOST
+        self._email_porta_cache = EMAIL_SMTP_PORT
+        self._email_remetente_cache = EMAIL_REMETENTE
+        self._email_senha_cache = EMAIL_SENHA
+        self._email_destinatario_cache = EMAIL_DESTINATARIO
+        self.var_email_host.trace_add("write", lambda *_: setattr(self, "_email_host_cache", self.var_email_host.get().strip()))
+        self.var_email_porta.trace_add("write", lambda *_: self._atualizar_cache_int("_email_porta_cache", self.var_email_porta, minimo=1))
+        self.var_email_remetente.trace_add("write", lambda *_: setattr(self, "_email_remetente_cache", self.var_email_remetente.get().strip()))
+        self.var_email_senha.trace_add("write", lambda *_: setattr(self, "_email_senha_cache", self.var_email_senha.get().strip()))
+        self.var_email_destinatario.trace_add("write", lambda *_: setattr(self, "_email_destinatario_cache", self.var_email_destinatario.get().strip()))
+
+        self.heartbeat = HeartbeatMonitor(caminho=DATA_DIR / "heartbeat.json", limite_segundos=480)
+        self.notificador_email = NotificadorEmailEmergencia(cooldown_segundos=1800)
+        self.evento_reciclar_forcado = threading.Event()
+        self.var_limite_notas.trace_add(
+            "write",
+            lambda *_: self._atualizar_cache_int("_limite_cache", self.var_limite_notas, minimo=1),
+        )
+        self.var_intervalo.trace_add(
+            "write",
+            lambda *_: self._atualizar_cache_int("_intervalo_cache", self.var_intervalo, minimo=1),
+        )
         self.var_intervalo_conciliacao.trace_add(
             "write",
             lambda *_: self._atualizar_cache_int("_intervalo_conciliacao_cache", self.var_intervalo_conciliacao),
@@ -280,6 +340,18 @@ class App(tk.Tk):
         self._construir_interface()
         self._agendar_metricas()
         self._processar_fila_logs()
+
+        if getattr(db_mod, "BANCO_FOI_RESTAURADO", False):
+            threading.Thread(
+                target=lambda: self._enviar_email_emergencia(
+                    "⚠️ Lançador de Notas: Banco Restaurado Automaticamente",
+                    "O banco local notas.db apresentou corrupção ao iniciar e foi restaurado "
+                    "automaticamente a partir do backup mais recente em backups/.",
+                    chave_cooldown="banco_restaurado",
+                    forcar=True,
+                ),
+                daemon=True,
+            ).start()
 
         self.protocol("WM_DELETE_WINDOW", self._ao_fechar)
 
@@ -639,11 +711,11 @@ class App(tk.Tk):
         self.txt_logs.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         # ================= ABA 2: CONFIGURAÇÕES & AVANÇADO =================
-        frame_erp = ttk.LabelFrame(aba_config, text=" 🔗 Central ERP & Acesso ", padding=10)
-        frame_erp.pack(fill=tk.X, pady=(0, 10))
+        frame_erp = ttk.LabelFrame(aba_config, text=" 🔗 Central ERP & Acesso ", padding=6)
+        frame_erp.pack(fill=tk.X, pady=(0, 5))
 
         frame_url = ttk.Frame(frame_erp)
-        frame_url.pack(fill=tk.X, pady=(0, 6))
+        frame_url.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(frame_url, text="Link do ERP:", width=17).pack(side=tk.LEFT)
         ent_url = ttk.Entry(frame_url, textvariable=self.var_erp_url, font=("Menlo", 9))
         ent_url.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -670,11 +742,11 @@ class App(tk.Tk):
         self.btn_ver_senha.pack(side=tk.LEFT)
         self._tip(self.btn_ver_senha, "Mostra ou oculta a senha do ERP.")
 
-        frame_zap = ttk.LabelFrame(aba_config, text=" 📱 WhatsApp, Filtros & Notificações ", padding=10)
-        frame_zap.pack(fill=tk.X, pady=(0, 10))
+        frame_zap = ttk.LabelFrame(aba_config, text=" 📱 WhatsApp, Filtros & Notificações ", padding=6)
+        frame_zap.pack(fill=tk.X, pady=(0, 5))
 
         frame_z1 = ttk.Frame(frame_zap)
-        frame_z1.pack(fill=tk.X, pady=(0, 6))
+        frame_z1.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(frame_z1, text="WhatsApp Alertas:", width=17).pack(side=tk.LEFT)
         ent_zap_alerta = ttk.Entry(frame_z1, textvariable=self.var_whatsapp_alerta, width=24, font=("Menlo", 9))
         ent_zap_alerta.pack(side=tk.LEFT, padx=(0, 14))
@@ -701,11 +773,8 @@ class App(tk.Tk):
             "Nomes ou partes de nomes separados por vírgula que o robô deve ignorar totalmente (ex: Diretoria, Faturamento).",
         )
 
-        for widget in (ent_url, ent_user, self.ent_pass, ent_zap_alerta, ent_zap_grupo, ent_zap_ignorar):
-            widget.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
-
-        frame_temporizadores = ttk.LabelFrame(aba_config, text=" ⏱️ Temporizadores Automáticos (em tempo real) ", padding=10)
-        frame_temporizadores.pack(fill=tk.X, pady=(0, 10))
+        frame_temporizadores = ttk.LabelFrame(aba_config, text=" ⏱️ Temporizadores Automáticos (em tempo real) ", padding=6)
+        frame_temporizadores.pack(fill=tk.X, pady=(0, 5))
 
         ttk.Label(frame_temporizadores, text="Conferir s/ Cadastro e Controlados (min):").pack(side=tk.LEFT, padx=(0, 6))
         spn_conciliacao = ttk.Spinbox(
@@ -740,7 +809,106 @@ class App(tk.Tk):
         for spn in (spn_limite, spn_intervalo, spn_conciliacao, spn_relatorio):
             spn.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
 
-        frame_ferramentas = ttk.LabelFrame(aba_config, text=" 🛠️ Execução Manual & Manutenção ", padding=10)
+        frame_email = ttk.LabelFrame(aba_config, text=" 📧 E-mail de Emergência (SMTP — Opcional) ", padding=6)
+        frame_email.pack(fill=tk.X, pady=(0, 5))
+
+        frame_e1 = ttk.Frame(frame_email)
+        frame_e1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(frame_e1, text="Servidor SMTP:", width=17).pack(side=tk.LEFT)
+        ent_email_host = ttk.Entry(frame_e1, textvariable=self.var_email_host, width=20, font=("Menlo", 9))
+        ent_email_host.pack(side=tk.LEFT, padx=(0, 8))
+        self._tip(ent_email_host, "Servidor SMTP para envio (ex: smtp.gmail.com, smtp.office365.com).")
+
+        ttk.Label(frame_e1, text="Porta:").pack(side=tk.LEFT, padx=(0, 4))
+        ent_email_porta = ttk.Entry(frame_e1, textvariable=self.var_email_porta, width=6, font=("Menlo", 9))
+        ent_email_porta.pack(side=tk.LEFT, padx=(0, 12))
+        self._tip(ent_email_porta, "Porta SMTP (normalmente 587 para TLS ou 465 para SSL).")
+
+        ttk.Label(frame_e1, text="Destinatário:").pack(side=tk.LEFT, padx=(0, 4))
+        ent_email_dest = ttk.Entry(frame_e1, textvariable=self.var_email_destinatario, font=("Menlo", 9))
+        ent_email_dest.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(ent_email_dest, "E-mail que receberá avisos críticos (QR Code necessário, ERP offline >15m, travamento).")
+
+        frame_e2 = ttk.Frame(frame_email)
+        frame_e2.pack(fill=tk.X)
+        ttk.Label(frame_e2, text="E-mail Remetente:", width=17).pack(side=tk.LEFT)
+        ent_email_rem = ttk.Entry(frame_e2, textvariable=self.var_email_remetente, width=26, font=("Menlo", 9))
+        ent_email_rem.pack(side=tk.LEFT, padx=(0, 10))
+        self._tip(ent_email_rem, "Conta de e-mail usada para enviar os alertas.")
+
+        ttk.Label(frame_e2, text="Senha App:").pack(side=tk.LEFT, padx=(0, 4))
+        self.ent_email_pass = ttk.Entry(frame_e2, textvariable=self.var_email_senha, width=16, show="*")
+        self.ent_email_pass.pack(side=tk.LEFT, padx=(0, 4))
+        self._tip(
+            self.ent_email_pass,
+            "Senha da conta ou Senha de App (recomendado no Gmail).\nSalva localmente no arquivo .env.",
+        )
+
+        btn_ver_senha_email = ttk.Button(
+            frame_e2,
+            text="👁",
+            width=3,
+            command=self._alternar_visibilidade_senha_email,
+        )
+        btn_ver_senha_email.pack(side=tk.LEFT, padx=(0, 10))
+        self._tip(btn_ver_senha_email, "Mostra ou oculta a senha do e-mail.")
+
+        self.btn_testar_email = ttk.Button(
+            frame_e2,
+            text="🧪 Testar E-mail",
+            command=self._testar_email_emergencia,
+        )
+        self.btn_testar_email.pack(side=tk.RIGHT)
+        self._tip(self.btn_testar_email, "Envia um e-mail de teste agora para validar as configurações SMTP.")
+
+        frame_resiliencia = ttk.LabelFrame(aba_config, text=" ☁️ Backup Espelho & Auto-Início ", padding=6)
+        frame_resiliencia.pack(fill=tk.X, pady=(0, 5))
+
+        ttk.Label(frame_resiliencia, text="Pasta Espelho:", width=17).pack(side=tk.LEFT)
+        ent_espelho = ttk.Entry(frame_resiliencia, textvariable=self.var_backup_espelho, font=("Menlo", 9))
+        ent_espelho.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._tip(
+            ent_espelho,
+            "Pasta sincronizada na nuvem/rede (Google Drive, OneDrive) para receber cópia automática dos backups .zip.",
+        )
+
+        btn_escolher_espelho = ttk.Button(
+            frame_resiliencia,
+            text="📂 Escolher...",
+            command=self._escolher_pasta_espelho,
+        )
+        btn_escolher_espelho.pack(side=tk.LEFT, padx=(0, 12))
+        self._tip(btn_escolher_espelho, "Seleciona a pasta espelho no computador.")
+
+        chk_auto_iniciar = ttk.Checkbutton(
+            frame_resiliencia,
+            text="Auto-iniciar ao abrir",
+            variable=self.var_auto_iniciar,
+            command=self._salvar_configuracoes_interface,
+        )
+        chk_auto_iniciar.pack(side=tk.RIGHT)
+        self._tip(
+            chk_auto_iniciar,
+            "Inicia o monitoramento contínuo automaticamente 3s após abrir o aplicativo (ideal com o Agendador do Windows).",
+        )
+
+        for widget in (
+            ent_url,
+            ent_user,
+            self.ent_pass,
+            ent_zap_alerta,
+            ent_zap_grupo,
+            ent_zap_ignorar,
+            ent_email_host,
+            ent_email_porta,
+            ent_email_dest,
+            ent_email_rem,
+            self.ent_email_pass,
+            ent_espelho,
+        ):
+            widget.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
+
+        frame_ferramentas = ttk.LabelFrame(aba_config, text=" 🛠️ Execução Manual & Manutenção ", padding=6)
         frame_ferramentas.pack(fill=tk.X)
 
         self.btn_ciclo_unico = ttk.Button(
@@ -858,6 +1026,86 @@ class App(tk.Tk):
         else:
             self.ent_pass.config(show="")
             self.mostrar_senha = True
+
+    def _alternar_visibilidade_senha_email(self):
+        if self.mostrar_senha_email:
+            self.ent_email_pass.config(show="*")
+            self.mostrar_senha_email = False
+        else:
+            self.ent_email_pass.config(show="")
+            self.mostrar_senha_email = True
+
+    def _escolher_pasta_espelho(self):
+        pasta = filedialog.askdirectory(title="Selecionar Pasta Espelho para Backups (ex: Google Drive / OneDrive)")
+        if pasta:
+            self.var_backup_espelho.set(pasta)
+            self._salvar_configuracoes_interface()
+
+    def _enviar_email_emergencia(
+        self,
+        assunto: str,
+        corpo: str,
+        chave_cooldown: Optional[str] = None,
+        forcar: bool = False,
+    ) -> tuple:
+        """Envia alerta por e-mail SMTP usando os caches thread-safe atuais."""
+        host = self._email_host_cache
+        porta = self._email_porta_cache
+        remetente = self._email_remetente_cache
+        senha = self._email_senha_cache
+        destinatario = self._email_destinatario_cache
+        if not remetente or not senha or not destinatario:
+            return False, "E-mail não configurado."
+
+        ok, msg = self.notificador_email.enviar_email(
+            assunto=assunto,
+            corpo=corpo,
+            host=host,
+            porta=porta,
+            remetente=remetente,
+            senha=senha,
+            destinatario=destinatario,
+            chave_cooldown=chave_cooldown,
+            forcar=forcar,
+        )
+        if ok:
+            print(f"[E-mail Emergência] 📧 Alerta enviado para {destinatario}: {assunto}")
+        elif msg not in ("Em período de cooldown.", "Configuração de e-mail incompleta."):
+            print(f"[E-mail Emergência - Aviso] {msg}")
+        return ok, msg
+
+    def _testar_email_emergencia(self):
+        self._salvar_configuracoes_interface()
+        if not self._email_remetente_cache or not self._email_senha_cache or not self._email_destinatario_cache:
+            messagebox.showwarning(
+                "E-mail Incompleto",
+                "Preencha Servidor SMTP, Porta, E-mail Remetente, Senha App e Destinatário antes de testar.",
+            )
+            return
+
+        self.btn_testar_email.config(state=tk.DISABLED, text="⏳ Enviando...")
+
+        def tarefa():
+            ok, detalhe = self._enviar_email_emergencia(
+                assunto="✅ Teste de Alerta — Lançador de Notas",
+                corpo=(
+                    "Este é um e-mail de teste do Lançador de Notas.\n\n"
+                    "Se você recebeu esta mensagem, o canal reserva de emergência "
+                    "(QR Code necessário, ERP offline ou travamento) está funcionando!"
+                ),
+                forcar=True,
+            )
+
+            def finalizar():
+                self.btn_testar_email.config(state=tk.NORMAL, text="🧪 Testar E-mail")
+                if ok:
+                    messagebox.showinfo("Sucesso", f"E-mail de teste enviado para {self._email_destinatario_cache}!")
+                else:
+                    messagebox.showerror("Falha no Envio", detalhe)
+
+            self.after(0, finalizar)
+
+        threading.Thread(target=tarefa, daemon=True).start()
 
     def _criar_card(self, pai, titulo, valor_inicial, cor_destaque, arquivo_relatorio=None, dica=None):
         bg_padrao = "#f8f9fa"
@@ -1039,16 +1287,27 @@ class App(tk.Tk):
                         chat_reacao = nota.get("chat_origem") or origem
                         remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
                         msg_direta = f"✅ A *NF {num}*{remetente_info}, {desc_direta}, já foi lançada no sistema!"
+                        enviou_resp = False
                         try:
-                            zap_inst.responder_mensagem_nota(
-                                num,
-                                msg_citada,
-                                origem_contato=chat_reacao,
-                                mensagem_fallback=msg_direta,
-                                max_rolagens=4,
+                            enviou_resp = bool(
+                                zap_inst.responder_mensagem_nota(
+                                    num,
+                                    msg_citada,
+                                    origem_contato=chat_reacao,
+                                    mensagem_fallback=msg_direta,
+                                    max_rolagens=4,
+                                )
                             )
                         except Exception as err_resp:
                             print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
+                        if not enviou_resp:
+                            enfileirar_pendencia_whatsapp(
+                                "resposta",
+                                chat_reacao,
+                                numero_nota=num,
+                                mensagem=msg_citada,
+                                mensagem_fallback=msg_direta,
+                            )
 
         return resolvidas
 
@@ -1276,10 +1535,10 @@ class App(tk.Tk):
 
         self._iniciar_tarefa(teste, f"Testando Lançamento da Nota {numero}...")
 
-    def _atualizar_cache_int(self, attr: str, var: tk.IntVar) -> None:
+    def _atualizar_cache_int(self, attr: str, var: tk.IntVar, minimo: int = 0) -> None:
         """Mantém cache thread-safe para Spinboxes lidos durante o loop contínuo."""
         try:
-            setattr(self, attr, max(0, int(var.get())))
+            setattr(self, attr, max(minimo, int(var.get())))
         except (tk.TclError, ValueError, TypeError):
             pass
 
@@ -1315,20 +1574,40 @@ class App(tk.Tk):
             ultimo_backup = time.time()
             ultima_checagem_sem_cad = time.time()
             ultimo_relatorio_horario = time.time()
+            erp_indisponivel_desde = None
+            evento_fim_loop = threading.Event()
+
+            self.evento_reciclar_forcado.clear()
+            self.heartbeat.ativar()
+            self.heartbeat.pulsar("inicio_monitoramento")
+            threading.Thread(
+                target=self._supervisionar_heartbeat,
+                args=(evento_fim_loop,),
+                daemon=True,
+            ).start()
 
             try:
                 while not self.evento_parar.is_set():
+                    reciclagem_solicitada = False
                     try:
+                        inicio_sessao_navegadores = time.time()
+                        self.heartbeat.pulsar("abrindo_navegadores")
                         with sync_playwright() as p:
                             # 1. Abre o WhatsApp uma única vez e mantém ativo na tela
                             with WhatsAppMonitor(
                                 headless=headless,
                                 playwright_instance=p,
-                                chats_ignorar=self.var_whatsapp_ignorar.get().strip(),
-                                chat_alvo=self.var_whatsapp_chat.get().strip(),
+                                chats_ignorar=self._ignorar_cache,
+                                chat_alvo=self._chat_alvo_cache,
                             ) as zap:
                                 if not zap.abrir_e_garantir_login():
                                     self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
+                                    if zap.status_conexao == "qr_code":
+                                        self._enviar_email_emergencia(
+                                            "⚠️ Lançador de Notas: WhatsApp Desconectado (QR Code)",
+                                            "O WhatsApp Web precisa de nova leitura do QR Code para continuar capturando notas e enviando alertas.",
+                                            chave_cooldown="zap_qr_code",
+                                        )
                                     print("[Painel - Watchdog] WhatsApp não autenticou; nova tentativa em 15s...")
                                     for _ in range(15):
                                         if self.evento_parar.is_set():
@@ -1343,8 +1622,11 @@ class App(tk.Tk):
                                 with ERPLancador(headless=headless, url=url, usuario=user, senha=senha, playwright_instance=p) as erp:
                                     if erp.login_e_navegar_para_entrada():
                                         print("[Painel] ERP conectado e posicionado na tela Rec_1020.")
+                                        erp_indisponivel_desde = None
                                     else:
                                         print("[Painel - Aviso] ERP indisponível no início; o robô tentará reconectar nos próximos ciclos.")
+                                        if erp_indisponivel_desde is None:
+                                            erp_indisponivel_desde = time.time()
                                     print("[Painel] 🚀 Automação pronta! WhatsApp e ERP sincronizados sem recarregar.")
 
                                     if not backup_inicial_feito:
@@ -1354,29 +1636,58 @@ class App(tk.Tk):
 
                                     while not self.evento_parar.is_set():
                                         try:
-                                            # Atualiza filtros caso o usuário tenha alterado na interface
+                                            self.heartbeat.pulsar("inicio_ciclo")
+
+                                            # Atualiza filtros e parâmetros em tempo real de forma thread-safe
                                             zap.chats_ignorar = self._ignorar_cache
                                             zap.chat_alvo = self._chat_alvo_cache
+                                            num_alerta = self._alerta_cache
+                                            limite = max(1, int(self._limite_cache))
+                                            intervalo = max(1, int(self._intervalo_cache))
 
                                             # Auto-recuperação do ERP caso a sessão tenha expirado ou a rede tenha voltado
                                             erp_pronto = erp.verificar_ou_recuperar_sessao()
+                                            if erp_pronto:
+                                                erp_indisponivel_desde = None
+                                            else:
+                                                if erp_indisponivel_desde is None:
+                                                    erp_indisponivel_desde = time.time()
+                                                elif time.time() - erp_indisponivel_desde >= 900:
+                                                    self._enviar_email_emergencia(
+                                                        "🚨 Lançador de Notas: ERP Offline há mais de 15 min",
+                                                        f"O sistema não conseguiu reconectar ou autenticar no ERP ({url}) nos últimos 15 minutos.",
+                                                        chave_cooldown="erp_fora_do_ar",
+                                                    )
 
                                             # Varre novas mensagens no WhatsApp aberto
+                                            self.heartbeat.pulsar("varredura_whatsapp")
                                             zap.ler_mensagens_e_enfileirar()
                                             self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
                                             self.after(0, self._atualizar_metricas)
+
+                                            if zap.status_conexao == "qr_code":
+                                                self._enviar_email_emergencia(
+                                                    "⚠️ Lançador de Notas: WhatsApp Desconectado (QR Code)",
+                                                    "O WhatsApp Web desconectou durante a operação e aguarda nova leitura do QR Code.",
+                                                    chave_cooldown="zap_qr_code",
+                                                )
+
+                                            # Drena fila de reenvio de reações/respostas/alertas pendentes
+                                            if zap.status_conexao == "conectado":
+                                                self._processar_outbox_whatsapp(zap)
 
                                             # Processa notas pendentes diretamente no ERP já aberto
                                             if erp_pronto:
                                                 notas_pendentes = obter_notas_pendentes(limite=limite)
                                                 for nota in notas_pendentes:
-                                                    if self.evento_parar.is_set():
+                                                    if self.evento_parar.is_set() or self.evento_reciclar_forcado.is_set():
                                                         break
 
                                                     num = nota["numero_nota"]
                                                     origem = nota["origem_contato"]
                                                     id_unico = nota["id_unico"]
 
+                                                    self.heartbeat.pulsar("processando_nf", f"NF {num}")
                                                     res = erp.lancar_nota(id_unico=id_unico, numero_nota=num, origem_contato=origem)
                                                     st = res.get("status", "")
                                                     self.after(0, self._atualizar_metricas)
@@ -1388,17 +1699,28 @@ class App(tk.Tk):
                                                     # Se lançada com sucesso, reage com 👍 no WhatsApp já aberto
                                                     chat_reacao = nota.get("chat_origem") or origem
                                                     if st == "lancado":
+                                                        reagiu = False
                                                         try:
-                                                            zap.reagir_mensagem_nota_lancada(num, origem_contato=chat_reacao)
+                                                            reagiu = bool(zap.reagir_mensagem_nota_lancada(num, origem_contato=chat_reacao))
                                                         except Exception as err_reagir:
                                                             print(f"[WhatsApp] Aviso ao reagir com 👍: {err_reagir}")
+                                                        if not reagiu:
+                                                            enfileirar_pendencia_whatsapp("reacao", chat_reacao, numero_nota=num)
                                                     else:
                                                         msg_grupo = obter_mensagem_resposta_grupo(st)
                                                         if msg_grupo:
+                                                            respondeu = False
                                                             try:
-                                                                zap.responder_mensagem_nota(num, msg_grupo, origem_contato=chat_reacao)
+                                                                respondeu = bool(zap.responder_mensagem_nota(num, msg_grupo, origem_contato=chat_reacao))
                                                             except Exception as err_resp:
                                                                 print(f"[WhatsApp] Aviso ao responder NF {num} no chat: {err_resp}")
+                                                            if not respondeu:
+                                                                enfileirar_pendencia_whatsapp(
+                                                                    "resposta",
+                                                                    chat_reacao,
+                                                                    numero_nota=num,
+                                                                    mensagem=msg_grupo,
+                                                                )
 
                                                     # Dispara alerta de inconsistência/boleto se configurado
                                                     self._enviar_alertas_whatsapp(zap, num_alerta, res, num, origem)
@@ -1411,17 +1733,36 @@ class App(tk.Tk):
                                             eh_hora_conciliacao = (conc_min > 0) and (agora_ts - ultima_checagem_sem_cad >= conc_min * 60)
 
                                             if erp_pronto and (eh_hora_conciliacao or (eh_hora_relatorio and conc_min > 0)):
+                                                self.heartbeat.pulsar("conciliacao")
                                                 self._conciliar_notas_sem_cadastro(erp, zap_inst=zap)
                                                 ultima_checagem_sem_cad = time.time()
 
                                             if eh_hora_relatorio:
+                                                self.heartbeat.pulsar("relatorio_horario")
                                                 self._enviar_relatorio_horario_whatsapp(zap, num_alerta)
                                                 ultimo_relatorio_horario = time.time()
 
-                                            # Backup automático periódico a cada 6 horas
+                                            # Backup automático e compactação WAL periódicos a cada 6 horas
                                             if time.time() - ultimo_backup >= 21600:
+                                                compactar_wal()
                                                 executar_backup()
                                                 ultimo_backup = time.time()
+
+                                            # Reciclagem preventiva (6h) ou forçada pelo supervisor de travamento
+                                            reciclar_agora = (
+                                                self.evento_reciclar_forcado.is_set()
+                                                or (time.time() - inicio_sessao_navegadores >= 21600)
+                                            )
+                                            if not self.evento_parar.is_set() and reciclar_agora:
+                                                if self.evento_reciclar_forcado.is_set():
+                                                    print("[Painel - Watchdog] ♻️ Executando reciclagem forçada dos navegadores após alerta de travamento...")
+                                                    self.evento_reciclar_forcado.clear()
+                                                else:
+                                                    print("[Painel - Manutenção] ♻️ Reciclagem preventiva dos navegadores (6h) para liberar memória RAM...")
+                                                compactar_wal()
+                                                gc.collect()
+                                                reciclagem_solicitada = True
+                                                break
 
                                         except Exception as err_ciclo:
                                             registrar_excecao_log("Loop contínuo (ciclo)", err_ciclo, log_dir=LOGS_DIR)
@@ -1439,10 +1780,18 @@ class App(tk.Tk):
                                                 break
                                             print(f"[Painel - Aviso] Falha temporária no ciclo (rede/ERP): {err_ciclo}. Tentando novamente em {intervalo}s...")
 
+                                        self.heartbeat.pulsar("aguardando_proximo_ciclo")
                                         for _ in range(intervalo):
-                                            if self.evento_parar.is_set():
+                                            if self.evento_parar.is_set() or self.evento_reciclar_forcado.is_set():
                                                 break
                                             time.sleep(1)
+
+                        # Limpeza segura de caches do Chromium APÓS fechar as duas instâncias de navegador
+                        if reciclagem_solicitada:
+                            bytes_cache = limpar_cache_chromium_seguro([WHATSAPP_SESSION_DIR, ERP_SESSION_DIR])
+                            if bytes_cache > 0:
+                                mb_cache = bytes_cache / (1024 * 1024)
+                                print(f"[Painel - Manutenção] 🧹 Cache do Chromium limpo com segurança ({mb_cache:.1f} MB liberados).")
 
                     except Exception as err_watchdog:
                         if self.evento_parar.is_set():
@@ -1451,11 +1800,15 @@ class App(tk.Tk):
                         print(f"[Painel - Watchdog] Falha crítica na sessão do navegador: {err_watchdog}. Reiniciando em 15s...")
 
                     if not self.evento_parar.is_set():
-                        for _ in range(15):
+                        espera_reinicio = 3 if reciclagem_solicitada else 15
+                        for _ in range(espera_reinicio):
                             if self.evento_parar.is_set():
                                 break
                             time.sleep(1)
             finally:
+                evento_fim_loop.set()
+                self.heartbeat.desativar()
+                compactar_wal()
                 executar_backup()
 
             print("[Painel] Monitoramento contínuo finalizado.")
@@ -1555,42 +1908,126 @@ class App(tk.Tk):
         self.evento_parar.set()
         self.btn_parar.config(state=tk.DISABLED)
 
+    def _supervisionar_heartbeat(self, evento_fim_loop: threading.Event) -> None:
+        """Supervisor em background que detecta travamentos silenciosos via HeartbeatMonitor."""
+        while not self.evento_parar.is_set() and not evento_fim_loop.is_set():
+            for _ in range(30):
+                if self.evento_parar.is_set() or evento_fim_loop.is_set():
+                    return
+                time.sleep(1)
+
+            if self.heartbeat.esta_travado():
+                atraso = int(self.heartbeat.segundos_sem_pulso() or 0)
+                print(
+                    f"[Painel - Watchdog Heartbeat] 🚨 Robô sem pulso há {atraso}s! "
+                    "Solicitando reciclagem forçada dos navegadores..."
+                )
+                registrar_excecao_log(
+                    "Heartbeat Watchdog",
+                    RuntimeError(f"Sem pulso de atividade há {atraso}s."),
+                    log_dir=LOGS_DIR,
+                )
+                self._enviar_email_emergencia(
+                    "🚨 Lançador de Notas: Travamento Detectado (Reinício Automático)",
+                    f"O monitoramento contínuo ficou sem resposta por {atraso} segundos.\n"
+                    "O supervisor solicitou a reciclagem automática dos navegadores.",
+                    chave_cooldown="heartbeat_travado",
+                )
+                self.evento_reciclar_forcado.set()
+                self.heartbeat.pulsar("recuperacao_travamento", f"{atraso}s")
+
+    def _despachar_alerta_ou_enfileirar(self, zap, destino: str, mensagem: str) -> bool:
+        """Envia alerta no WhatsApp e enfileira na whatsapp_outbox caso falhe."""
+        if not destino or not mensagem:
+            return False
+        try:
+            enviado = bool(zap.enviar_alerta(destino, mensagem))
+            if enviado:
+                return True
+        except Exception as err_alerta:
+            print(f"[WhatsApp] Aviso ao enviar alerta: {err_alerta}")
+
+        enfileirar_pendencia_whatsapp("alerta", destino, mensagem=mensagem)
+        return False
+
+    def _processar_outbox_whatsapp(self, zap) -> None:
+        """Reenvia até 5 notificações/reações pendentes da fila whatsapp_outbox."""
+        pendencias = obter_pendencias_whatsapp(limite=5, max_tentativas=5, max_idade_horas=24)
+        for item in pendencias:
+            if self.evento_parar.is_set() or self.evento_reciclar_forcado.is_set():
+                break
+            item_id = int(item["id"])
+            tipo = item.get("tipo", "")
+            destino = item.get("destino", "")
+            numero_nota = item.get("numero_nota", "")
+            mensagem = item.get("mensagem", "")
+            fallback = item.get("mensagem_fallback", "")
+
+            enviado = False
+            try:
+                if tipo == "reacao" and numero_nota:
+                    enviado = bool(
+                        zap.reagir_mensagem_nota_lancada(numero_nota, origem_contato=destino)
+                    )
+                elif tipo == "resposta" and numero_nota and mensagem:
+                    enviado = bool(
+                        zap.responder_mensagem_nota(
+                            numero_nota,
+                            mensagem,
+                            origem_contato=destino,
+                            mensagem_fallback=fallback or None,
+                            max_rolagens=4,
+                        )
+                    )
+                elif tipo == "alerta" and destino and mensagem:
+                    enviado = bool(zap.enviar_alerta(destino, mensagem))
+            except Exception as err_outbox:
+                print(f"[WhatsApp - Outbox] Falha ao reenviar pendência #{item_id} ({tipo}): {err_outbox}")
+
+            if enviado:
+                remover_pendencia_whatsapp(item_id)
+                print(f"[WhatsApp - Outbox] ✅ Pendência #{item_id} ({tipo}) reenviada com sucesso.")
+            else:
+                registrar_tentativa_pendencia_whatsapp(item_id)
+
     def _enviar_alertas_whatsapp(self, zap, num_alerta: str, res: dict, num: str, origem: str) -> None:
         """Envia alertas no WhatsApp para inconsistências e notas inexistentes."""
         if not num_alerta:
             return
         st = res.get("status", "")
-        try:
-            if st == "produto_sem_cadastro":
-                zap.enviar_alerta(
-                    num_alerta,
-                    f"⚠️ *Alerta Lançador de Notas*\nA *NF {num}* possui produtos pendentes de cadastro no ERP!\nOrigem: {origem}",
-                )
-            elif st == "medicamento_controlado":
-                zap.enviar_alerta(
-                    num_alerta,
-                    f"💊 *Alerta Medicamento Controlado*\nA *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\nOrigem: {origem}",
-                )
-            elif st == "nota_inexistente":
-                zap.enviar_alerta(
-                    num_alerta,
-                    f"🔎 *Alerta Nota Inexistente*\nA *NF {num}* não existe no ERP (não apareceu no filtro ao digitar)!\nOrigem: {origem}",
-                )
-            elif st == "erro":
-                detalhe = " ".join(str(res.get("mensagem", "Erro inesperado")).split())[:180]
-                zap.enviar_alerta(
-                    num_alerta,
-                    f"❌ *Alerta de Erro no Lançamento*\nA *NF {num}* caiu em Outros Erros!\nMotivo: {detalhe}\nOrigem: {origem}",
-                )
-            fin = res.get("financeiro", {})
-            if fin.get("divergencia"):
-                dif = fin.get("diferenca", 0.0)
-                zap.enviar_alerta(
-                    num_alerta,
-                    f"💰 *Alerta Boleto Divergente*\nA *NF {num}* tem boleto R$ {dif:.2f} maior que a nota!\nOrigem: {origem}",
-                )
-        except Exception as err_alerta:
-            print(f"[WhatsApp] Aviso ao enviar alerta: {err_alerta}")
+        if st == "produto_sem_cadastro":
+            self._despachar_alerta_ou_enfileirar(
+                zap,
+                num_alerta,
+                f"⚠️ *Alerta Lançador de Notas*\nA *NF {num}* possui produtos pendentes de cadastro no ERP!\nOrigem: {origem}",
+            )
+        elif st == "medicamento_controlado":
+            self._despachar_alerta_ou_enfileirar(
+                zap,
+                num_alerta,
+                f"💊 *Alerta Medicamento Controlado*\nA *NF {num}* contém medicamento controlado/MS pendente e foi abortada para lançamento manual!\nOrigem: {origem}",
+            )
+        elif st == "nota_inexistente":
+            self._despachar_alerta_ou_enfileirar(
+                zap,
+                num_alerta,
+                f"🔎 *Alerta Nota Inexistente*\nA *NF {num}* não existe no ERP (não apareceu no filtro ao digitar)!\nOrigem: {origem}",
+            )
+        elif st == "erro":
+            detalhe = " ".join(str(res.get("mensagem", "Erro inesperado")).split())[:180]
+            self._despachar_alerta_ou_enfileirar(
+                zap,
+                num_alerta,
+                f"❌ *Alerta de Erro no Lançamento*\nA *NF {num}* caiu em Outros Erros!\nMotivo: {detalhe}\nOrigem: {origem}",
+            )
+        fin = res.get("financeiro", {})
+        if fin.get("divergencia"):
+            dif = fin.get("diferenca", 0.0)
+            self._despachar_alerta_ou_enfileirar(
+                zap,
+                num_alerta,
+                f"💰 *Alerta Boleto Divergente*\nA *NF {num}* tem boleto R$ {dif:.2f} maior que a nota!\nOrigem: {origem}",
+            )
 
     def _montar_mensagem_relatorio_horario(self) -> Optional[str]:
         """Monta o resumo horário de pendências (s/ Cadastro, Erros, Duplicadas, s/ Boleto e Divergentes)."""
@@ -1645,7 +2082,7 @@ class App(tk.Tk):
             msg = self._montar_mensagem_relatorio_horario()
             if not msg:
                 return False
-            enviado = zap.enviar_alerta(num_alerta, msg)
+            enviado = self._despachar_alerta_ou_enfileirar(zap, num_alerta, msg)
             if enviado:
                 print(f"[WhatsApp - Relatório Horário] Resumo enviado para '{num_alerta}'.")
             return bool(enviado)
@@ -1744,7 +2181,17 @@ class App(tk.Tk):
                 "WHATSAPP_CHAT_ALVO": self.var_whatsapp_chat.get().strip(),
                 "WHATSAPP_IGNORAR": self.var_whatsapp_ignorar.get().strip(),
                 "MODO_TESTE": "true" if self.var_modo_teste.get() else "false",
+                "AUTO_INICIAR_CONTINUO": "true" if self.var_auto_iniciar.get() else "false",
+                "BACKUP_ESPELHO_DIR": self.var_backup_espelho.get().strip(),
+                "EMAIL_SMTP_HOST": self.var_email_host.get().strip(),
+                "EMAIL_REMETENTE": self.var_email_remetente.get().strip(),
+                "EMAIL_SENHA": self.var_email_senha.get().strip(),
+                "EMAIL_DESTINATARIO": self.var_email_destinatario.get().strip(),
             }
+            try:
+                dados["EMAIL_SMTP_PORT"] = str(max(1, int(self.var_email_porta.get())))
+            except (tk.TclError, ValueError):
+                pass
             try:
                 dados["LIMITE_NOTAS_POR_EXECUCAO"] = str(self.var_limite_notas.get())
             except tk.TclError:
@@ -1788,9 +2235,37 @@ class App(tk.Tk):
         self.destroy()
 
 
-def main():
-    app = App()
-    app.mainloop()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Lançador de Notas — Painel de Automação")
+    parser.add_argument(
+        "--auto-iniciar",
+        action="store_true",
+        help="Inicia o monitoramento contínuo automaticamente ao abrir a janela.",
+    )
+    args, _ = parser.parse_known_args(argv)
+
+    lock = InstanciaUnicaLock(DATA_DIR / "app.lock")
+    if not lock.adquirir():
+        aviso_root = tk.Tk()
+        aviso_root.withdraw()
+        try:
+            messagebox.showwarning(
+                "Instância Já em Execução",
+                "O Lançador de Notas já está aberto neste computador.\n"
+                "Verifique a janela aberta na barra de tarefas antes de iniciar outro processo.",
+                parent=aviso_root,
+            )
+        finally:
+            aviso_root.destroy()
+        return
+
+    try:
+        app = App()
+        if args.auto_iniciar or app.var_auto_iniciar.get():
+            app.after(3000, app._iniciar_continuo)
+        app.mainloop()
+    finally:
+        lock.liberar()
 
 
 if __name__ == "__main__":

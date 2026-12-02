@@ -16,6 +16,7 @@ from .config import (
 from .extractor import extrair_numeros_notas
 from .database import inserir_nota, obter_status_nota, agendar_verificacao_duplicidade
 from .diagnostics import registrar_excecao_log, salvar_screenshot_diagnostico
+from .resilience import escrever_json_atomico
 from .reporter import registrar_duplicidade
 
 CHECKPOINT_FILE = DATA_DIR / "whatsapp_checkpoint.json"
@@ -87,8 +88,33 @@ class WhatsAppMonitor:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.fechar()
 
+    def _fechar_contexto_atual(self) -> None:
+        """Fecha com segurança o contexto Chromium anterior para não deixar processos zumbis."""
+        if self.context is not None:
+            try:
+                self.context.close()
+            except Exception:
+                pass
+            self.context = None
+        self.page = None
+
+    def _fechar_abas_extras(self) -> None:
+        """Fecha eventuais abas extras abertas no navegador do WhatsApp para poupar RAM."""
+        try:
+            if not self.context or not self.page:
+                return
+            for pg in list(self.context.pages):
+                if pg is not self.page and not pg.is_closed():
+                    try:
+                        pg.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     def iniciar(self) -> None:
         """Inicializa o navegador com perfil persistente para manter a sessão salva."""
+        self._fechar_contexto_atual()
         if not self._playwright:
             self._playwright = sync_playwright().start()
 
@@ -96,7 +122,16 @@ class WhatsAppMonitor:
             "--disable-blink-features=AutomationControlled",
             "--no-default-browser-check",
             "--disable-infobars",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--mute-audio",
         ]
+        if self.headless:
+            args.append("--disable-gpu")
         user_agent_desktop = (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -520,8 +555,7 @@ class WhatsAppMonitor:
 
     def _salvar_dados_checkpoint(self, dados: Dict[str, Any]) -> None:
         try:
-            with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
-                json.dump(dados, f, ensure_ascii=False, indent=2)
+            escrever_json_atomico(CHECKPOINT_FILE, dados)
         except Exception as e:
             print(f"[WhatsApp] Aviso ao salvar checkpoint: {e}")
 
@@ -834,6 +868,7 @@ class WhatsAppMonitor:
         if not self._garantir_sessao_ativa():
             return 0, []
 
+        self._fechar_abas_extras()
         self._ciclo_varredura += 1
 
         self._fechar_modais_whatsapp()

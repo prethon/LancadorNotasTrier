@@ -1,52 +1,180 @@
+import os
 import sqlite3
 import hashlib
+import threading
+import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any, Tuple
-from .config import DB_PATH
+from pathlib import Path
+from typing import Optional, List, Dict, Any, Tuple, Iterator
+from .config import DB_PATH, BASE_DIR
+
+_DB_INIT_LOCK = threading.Lock()
+_DB_INICIALIZADO_PATH: Optional[str] = None
+BANCO_FOI_RESTAURADO: bool = False
 
 
-def get_connection() -> sqlite3.Connection:
-    """Retorna uma conexão configurada com o SQLite (com timeout anti-lock)."""
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
+    """Retorna uma conexão SQLite com commit/rollback automático e fechamento garantido."""
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _arquivo_sqlite_integro(caminho: Path) -> bool:
+    """Valida a integridade estrutural de um arquivo SQLite via PRAGMA quick_check."""
+    conn_chk = None
+    try:
+        conn_chk = sqlite3.connect(caminho, timeout=5.0)
+        row = conn_chk.execute("PRAGMA quick_check").fetchone()
+        return bool(row and str(row[0]).strip().lower() == "ok")
+    except Exception:
+        return False
+    finally:
+        if conn_chk is not None:
+            try:
+                conn_chk.close()
+            except Exception:
+                pass
+
+
+def _verificar_e_restaurar_banco_corrompido(backups_dir: Optional[Path] = None) -> bool:
+    """
+    Verifica a integridade de DB_PATH antes de usar; se corrompido, preserva o arquivo
+    danificado e restaura automaticamente o backup .zip mais recente válido.
+    """
+    global BANCO_FOI_RESTAURADO
+    db_file = Path(DB_PATH)
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return False
+    if _arquivo_sqlite_integro(db_file):
+        return False
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    corrompido_dest = db_file.with_name(f"{db_file.stem}.corrompido_{ts}{db_file.suffix}")
+    try:
+        os.replace(db_file, corrompido_dest)
+    except Exception:
+        pass
+    for sufixo in ("-wal", "-shm"):
+        aux = Path(f"{db_file}{sufixo}")
+        if aux.exists():
+            try:
+                aux.unlink()
+            except Exception:
+                pass
+
+    pasta_bkp = backups_dir or (BASE_DIR / "backups")
+    if pasta_bkp.exists():
+        zips = sorted(pasta_bkp.glob("backup_*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for zpath in zips:
+            tmp_restore = db_file.with_name(f"{db_file.name}.restoring")
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    if "notas.db" not in zf.namelist():
+                        continue
+                    with zf.open("notas.db") as src_f, open(tmp_restore, "wb") as dst_f:
+                        dst_f.write(src_f.read())
+                if _arquivo_sqlite_integro(tmp_restore):
+                    os.replace(tmp_restore, db_file)
+                    BANCO_FOI_RESTAURADO = True
+                    print(
+                        f"[DB - Auto-Restauração] ⚠️ Banco corrompido detectado! "
+                        f"Restaurado automaticamente a partir de {zpath.name}."
+                    )
+                    return True
+            except Exception:
+                pass
+            finally:
+                if tmp_restore.exists():
+                    try:
+                        tmp_restore.unlink()
+                    except Exception:
+                        pass
+
+    print(
+        f"[DB - Alerta] ⚠️ Banco corrompido movido para {corrompido_dest.name}; "
+        "nenhum backup válido encontrado, recriando banco limpo."
+    )
+    return False
 
 
 def init_db() -> None:
-    """Cria a tabela de notas fiscais, índices e ativa modo WAL caso não existam."""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        try:
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA synchronous=NORMAL")
-        except Exception:
-            pass
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS notas (
-                id_unico TEXT PRIMARY KEY,
-                origem_contato TEXT NOT NULL,
-                chat_origem TEXT,
-                numero_nota TEXT NOT NULL,
-                status TEXT NOT NULL,
-                tentativas INTEGER DEFAULT 0,
-                mensagem_erro TEXT,
-                criado_em TEXT NOT NULL,
-                atualizado_em TEXT NOT NULL
+    """Verifica integridade, cria tabelas/índices e ativa modo WAL (uma vez por caminho de banco)."""
+    global _DB_INICIALIZADO_PATH
+    caminho_atual = str(Path(DB_PATH).resolve())
+    if _DB_INICIALIZADO_PATH == caminho_atual and Path(DB_PATH).exists():
+        return
+
+    with _DB_INIT_LOCK:
+        if _DB_INICIALIZADO_PATH == caminho_atual and Path(DB_PATH).exists():
+            return
+        _verificar_e_restaurar_banco_corrompido()
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+            except Exception:
+                pass
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notas (
+                    id_unico TEXT PRIMARY KEY,
+                    origem_contato TEXT NOT NULL,
+                    chat_origem TEXT,
+                    numero_nota TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    tentativas INTEGER DEFAULT 0,
+                    mensagem_erro TEXT,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        try:
-            cursor.execute("ALTER TABLE notas ADD COLUMN chat_origem TEXT")
-        except sqlite3.OperationalError:
-            pass
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_notas_status ON notas(status)"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_notas_numero ON notas(numero_nota)"
-        )
-        conn.commit()
+            try:
+                cursor.execute("ALTER TABLE notas ADD COLUMN chat_origem TEXT")
+            except sqlite3.OperationalError:
+                pass
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_status ON notas(status)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_numero ON notas(numero_nota)"
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS whatsapp_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tipo TEXT NOT NULL,
+                    destino TEXT NOT NULL,
+                    numero_nota TEXT,
+                    mensagem TEXT,
+                    mensagem_fallback TEXT,
+                    tentativas INTEGER DEFAULT 0,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+        _DB_INICIALIZADO_PATH = caminho_atual
+
+
+def compactar_wal() -> None:
+    """Força checkpoint do WAL do SQLite para evitar crescimento do arquivo .db-wal em longa execução."""
+    try:
+        if not Path(DB_PATH).exists():
+            return
+        with get_connection() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
 
 
 def gerar_id_unico(origem_contato: str, numero_nota: str) -> str:
@@ -328,3 +456,90 @@ def obter_resumo_estatisticas() -> Dict[str, int]:
         cursor.execute("SELECT status, COUNT(*) as total FROM notas GROUP BY status")
         rows = cursor.fetchall()
         return {row["status"]: row["total"] for row in rows}
+
+
+def enfileirar_pendencia_whatsapp(
+    tipo: str,
+    destino: str,
+    numero_nota: str = "",
+    mensagem: str = "",
+    mensagem_fallback: str = "",
+) -> int:
+    """Salva uma reação, resposta ou alerta do WhatsApp que falhou para reenvio automático."""
+    init_db()
+    agora = datetime.now().isoformat()
+    tipo_l = (tipo or "").strip()
+    dest_l = (destino or "").strip()
+    num_l = (numero_nota or "").strip()
+    msg_l = (mensagem or "").strip()
+    fb_l = (mensagem_fallback or "").strip()
+    if not tipo_l or not dest_l:
+        return 0
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id FROM whatsapp_outbox
+            WHERE tipo = ? AND destino = ? AND COALESCE(numero_nota, '') = ? AND COALESCE(mensagem, '') = ?
+            LIMIT 1
+            """,
+            (tipo_l, dest_l, num_l, msg_l),
+        )
+        existente = cursor.fetchone()
+        if existente:
+            return int(existente["id"])
+
+        cursor.execute(
+            """
+            INSERT INTO whatsapp_outbox (
+                tipo, destino, numero_nota, mensagem, mensagem_fallback, tentativas, criado_em, atualizado_em
+            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (tipo_l, dest_l, num_l, msg_l, fb_l, agora, agora),
+        )
+        conn.commit()
+        return int(cursor.lastrowid or 0)
+
+
+def obter_pendencias_whatsapp(
+    limite: int = 5,
+    max_tentativas: int = 5,
+    max_idade_horas: int = 24,
+) -> List[Dict[str, Any]]:
+    """Limpa itens expirados e retorna as pendências elegíveis de reenvio no WhatsApp."""
+    init_db()
+    cutoff_iso = (datetime.now() - timedelta(hours=max_idade_horas)).isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM whatsapp_outbox WHERE tentativas >= ? OR criado_em < ?",
+            (int(max_tentativas), cutoff_iso),
+        )
+        cursor.execute(
+            "SELECT * FROM whatsapp_outbox ORDER BY id ASC LIMIT ?",
+            (max(1, int(limite)),),
+        )
+        rows = cursor.fetchall()
+        conn.commit()
+        return [dict(row) for row in rows]
+
+
+def remover_pendencia_whatsapp(item_id: int) -> None:
+    """Remove da fila de saída do WhatsApp após envio bem-sucedido."""
+    init_db()
+    with get_connection() as conn:
+        conn.execute("DELETE FROM whatsapp_outbox WHERE id = ?", (int(item_id),))
+        conn.commit()
+
+
+def registrar_tentativa_pendencia_whatsapp(item_id: int) -> None:
+    """Incrementa o contador de tentativas de uma pendência da fila do WhatsApp."""
+    init_db()
+    agora = datetime.now().isoformat()
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE whatsapp_outbox SET tentativas = tentativas + 1, atualizado_em = ? WHERE id = ?",
+            (agora, int(item_id)),
+        )
+        conn.commit()

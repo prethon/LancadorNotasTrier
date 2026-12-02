@@ -26,10 +26,18 @@ load_dotenv(BASE_DIR / ".env")
 
 # Configurações de execução
 MODO_TESTE = os.getenv("MODO_TESTE", "true").strip().lower() in ("true", "1", "yes", "sim")
+AUTO_INICIAR_CONTINUO = os.getenv("AUTO_INICIAR_CONTINUO", "false").strip().lower() in ("true", "1", "yes", "sim")
 LIMITE_NOTAS_POR_EXECUCAO = int(os.getenv("LIMITE_NOTAS_POR_EXECUCAO", "1"))
 INTERVALO_MONITORAMENTO_SEGUNDOS = int(os.getenv("INTERVALO_MONITORAMENTO_SEGUNDOS", "10"))
 INTERVALO_CONCILIACAO_MINUTOS = max(0, int(os.getenv("INTERVALO_CONCILIACAO_MINUTOS", "30") or "30"))
 INTERVALO_RELATORIO_MINUTOS = max(0, int(os.getenv("INTERVALO_RELATORIO_MINUTOS", "60") or "60"))
+
+# Alertas de emergência por E-mail (SMTP - opcional)
+EMAIL_SMTP_HOST = os.getenv("EMAIL_SMTP_HOST", "smtp.gmail.com").strip()
+EMAIL_SMTP_PORT = int(os.getenv("EMAIL_SMTP_PORT", "587") or "587")
+EMAIL_REMETENTE = os.getenv("EMAIL_REMETENTE", "").strip()
+EMAIL_SENHA = os.getenv("EMAIL_SENHA", "").strip()
+EMAIL_DESTINATARIO = os.getenv("EMAIL_DESTINATARIO", "").strip()
 
 # Configurações do WhatsApp Web
 WHATSAPP_CHAT_ALVO = os.getenv("WHATSAPP_CHAT_ALVO", "").strip()
