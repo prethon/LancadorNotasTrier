@@ -535,9 +535,11 @@ class ERPLancador:
             return {"status": "adiado", "mensagem": msg}
 
         try:
-            # 0. Garante que não há modal/iframe/overlay realmente VISÍVEL residual aberto e limpa filtros
+            # 0. Aguarda eventual carregamento (#divLoading), fecha modal residual e limpa filtros
+            self._aguardar_carregamento_erp(timeout_segundos=15.0)
             if self._modal_visivel_aberto(incluir_iframe=True):
                 self._fechar_iframe_ou_sair()
+            self._aguardar_carregamento_erp(timeout_segundos=10.0)
             if self._modal_visivel_aberto(incluir_iframe=True):
                 print("[ERP - Auto-Recuperação] Modal persistente detectado antes da nota. Recarregando tela Rec_1020...")
                 try:
@@ -856,16 +858,57 @@ class ERPLancador:
             time.sleep(0.5)
 
         ok = self.verificar_ou_recuperar_sessao()
+        if ok:
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
         if ok and self._modal_visivel_aberto(incluir_iframe=True):
             time.sleep(0.6)
             ok = self.verificar_ou_recuperar_sessao()
         return ok
 
+    def _elemento_eh_loading(self, el) -> bool:
+        """Identifica o overlay temporário #divLoading ('Processando informações...')."""
+        try:
+            qtd = el.locator("#divLoading").count()
+            if isinstance(qtd, int) and qtd > 0:
+                return True
+        except Exception:
+            pass
+        try:
+            el_id = el.get_attribute("id")
+            if isinstance(el_id, str) and el_id == "divLoading":
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _eh_loading_erp_ativo(self) -> bool:
+        """Retorna True se o overlay #divLoading ('Processando informações...') estiver visível."""
+        if not self.page:
+            return False
+        try:
+            loc_loading = self.page.locator("#divLoading")
+            qtd = loc_loading.count()
+            return bool(isinstance(qtd, int) and qtd > 0 and loc_loading.first.is_visible() is True)
+        except Exception:
+            return False
+
+    def _aguardar_carregamento_erp(self, timeout_segundos: float = 20.0) -> bool:
+        """Aguarda o overlay temporário #divLoading desaparecer antes de clicar na tela Rec_1020."""
+        if not self.page:
+            return True
+        inicio = time.monotonic()
+        while (time.monotonic() - inicio) < timeout_segundos:
+            if not self._eh_loading_erp_ativo():
+                return True
+            time.sleep(0.4)
+        return not self._eh_loading_erp_ativo()
+
     def _garantir_campo_nota_visivel(self):
         """
-        Garante que o campo 'Número nota fiscal' esteja visível, desbloqueando eventual
-        popup de autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
+        Garante que o campo 'Número nota fiscal' esteja visível, aguardando eventual
+        #divLoading e desbloqueando autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
         """
+        self._aguardar_carregamento_erp(timeout_segundos=20.0)
         campo_nota = self._obter_campo_nota()
         precisa_abrir_filtros = (campo_nota.count() == 0)
         if not precisa_abrir_filtros:
@@ -877,11 +920,13 @@ class ERPLancador:
             return campo_nota
 
         for tentativa in range(2):
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
             try:
                 if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                     self.verificar_ou_recuperar_sessao()
                 elif self._modal_visivel_aberto(incluir_iframe=True):
                     self._fechar_iframe_ou_sair()
+                    self._aguardar_carregamento_erp(timeout_segundos=10.0)
                     if self._modal_visivel_aberto(incluir_iframe=True):
                         self._recarregar_e_reautenticar()
             except Exception:
@@ -890,6 +935,7 @@ class ERPLancador:
             filtros = self.page.get_by_text("Filtros Avançados")
             if filtros.count() > 0:
                 try:
+                    self._aguardar_carregamento_erp(timeout_segundos=20.0)
                     filtros.first.click(timeout=10000)
                     time.sleep(0.5)
                     break
@@ -897,6 +943,8 @@ class ERPLancador:
                     if tentativa == 0:
                         if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                             self.verificar_ou_recuperar_sessao()
+                        elif self._eh_loading_erp_ativo():
+                            self._aguardar_carregamento_erp(timeout_segundos=20.0)
                         else:
                             self._recarregar_e_reautenticar()
                     else:
@@ -905,19 +953,21 @@ class ERPLancador:
         return self._obter_campo_nota()
 
     def _limpar_filtros_tela(self) -> None:
-        """Clica no botão 'Limpar [F5]' na tela Rec_1020 para não acumular notas na caixa de filtro."""
+        """Clica no botão 'Limpar [F5]' na tela Rec_1020 e aguarda eventual carregamento AJAX."""
         try:
+            self._aguardar_carregamento_erp(timeout_segundos=10.0)
             btn_limpar = self.page.get_by_role("button", name="Limpar [F5]")
             if btn_limpar.count() == 0:
                 btn_limpar = self.page.locator("button:has-text('Limpar [F5]'), input[value*='Limpar']")
             if btn_limpar.count() > 0 and btn_limpar.first.is_visible():
                 btn_limpar.first.click(timeout=3000)
-                time.sleep(0.8)
+                time.sleep(0.4)
+                self._aguardar_carregamento_erp(timeout_segundos=15.0)
         except Exception:
             pass
 
     def _modal_visivel_aberto(self, incluir_iframe: bool = True) -> bool:
-        """Verifica se há modal_overlay, modal_container ou iframe realmente visível na tela (ignora elementos ocultos)."""
+        """Verifica se há modal_overlay, modal_container ou iframe realmente visível (ignora #divLoading)."""
         try:
             seletor = "div.modal_overlay, div.modal_container, iframe" if incluir_iframe else "div.modal_overlay, div.modal_container"
             itens = self.page.locator(seletor)
@@ -928,6 +978,8 @@ class ERPLancador:
                 try:
                     el = itens.nth(idx)
                     if el.is_visible():
+                        if self._elemento_eh_loading(el):
+                            continue
                         box = el.bounding_box()
                         if box and box.get("width", 0) > 10 and box.get("height", 0) > 10:
                             return True
@@ -1528,8 +1580,10 @@ class ERPLancador:
             if not self.verificar_ou_recuperar_sessao():
                 return None
 
+            self._aguardar_carregamento_erp(timeout_segundos=15.0)
             if self._modal_visivel_aberto(incluir_iframe=True):
                 self._fechar_iframe_ou_sair()
+            self._aguardar_carregamento_erp(timeout_segundos=10.0)
             if self._modal_visivel_aberto(incluir_iframe=True):
                 if not self._recarregar_e_reautenticar():
                     return None
@@ -1543,9 +1597,11 @@ class ERPLancador:
             if not self._preencher_filtro_nota(campo_nota, str(numero_nota).strip()):
                 return False
 
+            self._aguardar_carregamento_erp(timeout_segundos=10.0)
             self._selecionar_filtro("Importadas")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
-            time.sleep(1.8)
+            time.sleep(1.5)
+            self._aguardar_carregamento_erp(timeout_segundos=15.0)
             return self.page.get_by_role("button", name="Submit").count() > 0
         except Exception as err:
             print(f"[ERP - Aviso] Falha ao verificar NF {numero_nota} em Importadas: {err}")
@@ -1559,6 +1615,7 @@ class ERPLancador:
             return None
         finally:
             try:
+                self._aguardar_carregamento_erp(timeout_segundos=8.0)
                 self._selecionar_filtro("Não Importadas")
                 self._limpar_filtros_tela()
             except Exception:
