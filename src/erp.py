@@ -254,24 +254,27 @@ class ERPLancador:
 
     def _selecionar_filtro(self, nome_opcao: str) -> None:
         """Seleciona o botão de opção (radio) no grupo Seleção (Não Importadas / Importadas)."""
+        selecionou = False
         try:
             radio = self.page.get_by_label(re.compile(f"^{re.escape(nome_opcao)}", re.IGNORECASE))
             if radio.count() > 0:
                 radio.first.check()
-                time.sleep(0.5)
-                return
-
-            rotulo = self.page.locator(f"label:has-text('{nome_opcao}'), span:has-text('{nome_opcao}')")
-            if rotulo.count() > 0:
-                rotulo.first.click()
-                time.sleep(0.5)
-                return
-
-            termo = "nao" if "não" in nome_opcao.lower() else "import"
-            self.page.locator(f"input[type='radio'][value*='{termo}']").first.check()
-            time.sleep(0.5)
+                selecionou = True
+            else:
+                rotulo = self.page.locator(f"label:has-text('{nome_opcao}'), span:has-text('{nome_opcao}')")
+                if rotulo.count() > 0:
+                    rotulo.first.click()
+                    selecionou = True
+                else:
+                    termo = "nao" if "não" in nome_opcao.lower() else "import"
+                    self.page.locator(f"input[type='radio'][value*='{termo}']").first.check()
+                    selecionou = True
         except Exception as e:
             print(f"[ERP] Aviso ao selecionar filtro '{nome_opcao}': {e}")
+
+        if selecionou:
+            time.sleep(0.5)
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
 
     @staticmethod
     def _texto_indica_ms_lote(txt: str) -> bool:
@@ -866,9 +869,9 @@ class ERPLancador:
         return ok
 
     def _elemento_eh_loading(self, el) -> bool:
-        """Identifica o overlay temporário #divLoading ('Processando informações...')."""
+        """Identifica os overlays temporários #divLoading e .modal_loading."""
         try:
-            qtd = el.locator("#divLoading").count()
+            qtd = el.locator("#divLoading, .modal_loading").count()
             if isinstance(qtd, int) and qtd > 0:
                 return True
         except Exception:
@@ -877,23 +880,34 @@ class ERPLancador:
             el_id = el.get_attribute("id")
             if isinstance(el_id, str) and el_id == "divLoading":
                 return True
+            el_cls = el.get_attribute("class")
+            if isinstance(el_cls, str) and "modal_loading" in el_cls.split():
+                return True
         except Exception:
             pass
         return False
 
     def _eh_loading_erp_ativo(self) -> bool:
-        """Retorna True se o overlay #divLoading ('Processando informações...') estiver visível."""
+        """Retorna True se #divLoading ou .modal_loading estiver visível bloqueando cliques."""
         if not self.page:
             return False
         try:
-            loc_loading = self.page.locator("#divLoading")
+            loc_loading = self.page.locator("#divLoading, .modal_loading")
             qtd = loc_loading.count()
-            return bool(isinstance(qtd, int) and qtd > 0 and loc_loading.first.is_visible() is True)
+            if not isinstance(qtd, int) or qtd <= 0:
+                return False
+            for idx in range(qtd):
+                try:
+                    if loc_loading.nth(idx).is_visible() is True:
+                        return True
+                except Exception:
+                    continue
+            return False
         except Exception:
             return False
 
     def _aguardar_carregamento_erp(self, timeout_segundos: float = 20.0) -> bool:
-        """Aguarda o overlay temporário #divLoading desaparecer antes de clicar na tela Rec_1020."""
+        """Aguarda os overlays #divLoading e .modal_loading desaparecerem antes de clicar na tela Rec_1020."""
         if not self.page:
             return True
         inicio = time.monotonic()
@@ -906,9 +920,9 @@ class ERPLancador:
     def _garantir_campo_nota_visivel(self):
         """
         Garante que o campo 'Número nota fiscal' esteja visível, aguardando eventual
-        #divLoading e desbloqueando autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
+        #divLoading/.modal_loading e desbloqueando autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
         """
-        self._aguardar_carregamento_erp(timeout_segundos=20.0)
+        self._aguardar_carregamento_erp(timeout_segundos=35.0)
         campo_nota = self._obter_campo_nota()
         precisa_abrir_filtros = (campo_nota.count() == 0)
         if not precisa_abrir_filtros:
@@ -920,13 +934,13 @@ class ERPLancador:
             return campo_nota
 
         for tentativa in range(2):
-            self._aguardar_carregamento_erp(timeout_segundos=20.0)
+            self._aguardar_carregamento_erp(timeout_segundos=35.0)
             try:
                 if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                     self.verificar_ou_recuperar_sessao()
                 elif self._modal_visivel_aberto(incluir_iframe=True):
                     self._fechar_iframe_ou_sair()
-                    self._aguardar_carregamento_erp(timeout_segundos=10.0)
+                    self._aguardar_carregamento_erp(timeout_segundos=15.0)
                     if self._modal_visivel_aberto(incluir_iframe=True):
                         self._recarregar_e_reautenticar()
             except Exception:
@@ -935,7 +949,7 @@ class ERPLancador:
             filtros = self.page.get_by_text("Filtros Avançados")
             if filtros.count() > 0:
                 try:
-                    self._aguardar_carregamento_erp(timeout_segundos=20.0)
+                    self._aguardar_carregamento_erp(timeout_segundos=35.0)
                     filtros.first.click(timeout=10000)
                     time.sleep(0.5)
                     break
@@ -944,7 +958,8 @@ class ERPLancador:
                         if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                             self.verificar_ou_recuperar_sessao()
                         elif self._eh_loading_erp_ativo():
-                            self._aguardar_carregamento_erp(timeout_segundos=20.0)
+                            if not self._aguardar_carregamento_erp(timeout_segundos=35.0):
+                                self._recarregar_e_reautenticar()
                         else:
                             self._recarregar_e_reautenticar()
                     else:
@@ -1538,7 +1553,9 @@ class ERPLancador:
         Retorna True se estiver em Importadas, False se continuar em Não Importadas, ou None se incerto.
         """
         try:
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
             self._fechar_iframe_ou_sair()
+            self._aguardar_carregamento_erp(timeout_segundos=15.0)
             if self._modal_visivel_aberto(incluir_iframe=True):
                 self._recarregar_e_reautenticar()
 
@@ -1550,7 +1567,8 @@ class ERPLancador:
 
             self._selecionar_filtro("Importadas")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
-            time.sleep(1.8)
+            time.sleep(1.5)
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
             em_importadas = self.page.get_by_role("button", name="Submit").count() > 0
             if em_importadas:
                 self._limpar_filtros_tela()
@@ -1559,7 +1577,8 @@ class ERPLancador:
 
             self._selecionar_filtro("Não Importadas")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
-            time.sleep(1.8)
+            time.sleep(1.5)
+            self._aguardar_carregamento_erp(timeout_segundos=20.0)
             em_nao_importadas = self.page.get_by_role("button", name="Submit").count() > 0
             self._limpar_filtros_tela()
 
