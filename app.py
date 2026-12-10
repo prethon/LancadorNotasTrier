@@ -1,5 +1,6 @@
 import os
 import gc
+import csv
 import sys
 import time
 import queue
@@ -1692,15 +1693,141 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir o log de erros: {e}")
 
+    @staticmethod
+    def _ler_linhas_csv_relatorio(caminho: Path) -> tuple:
+        """Lê cabeçalho e linhas de um CSV de relatório (utf-8-sig, ';' ou ',')."""
+        with open(caminho, "r", newline="", encoding="utf-8-sig") as f:
+            amostra = f.readline()
+            f.seek(0)
+            delim = ";" if ";" in amostra else ","
+            linhas = [l for l in csv.reader(f, delimiter=delim) if any(c.strip() for c in l)]
+        if not linhas:
+            return [], []
+        return linhas[0], linhas[1:]
+
     def _abrir_arquivo_relatorio(self, nome_arquivo):
         try:
             caminho = REPORTS_DIR / nome_arquivo
             if not caminho.exists():
                 messagebox.showinfo("Relatório Vazio", f"Nenhuma ocorrência registrada em '{nome_arquivo}' até o momento.")
                 return
-            self._abrir_caminho_sistema(caminho)
+
+            cabecalho, dados = self._ler_linhas_csv_relatorio(caminho)
+            if not cabecalho:
+                messagebox.showinfo("Relatório Vazio", f"Nenhuma ocorrência registrada em '{nome_arquivo}' até o momento.")
+                return
+
+            titulos = {
+                "notas_lancadas.csv": "Notas Lançadas",
+                "duplicidades.csv": "Duplicidades no ERP",
+                "notas_inexistentes.csv": "Notas Inexistentes",
+                "produtos_sem_cadastro.csv": "Produtos sem Cadastro",
+                "medicamentos_controlados.csv": "Medicamentos Controlados",
+                "outros_erros.csv": "Outros Erros",
+                "notas_sem_boleto.csv": "Notas sem Boleto",
+                "boletos_divergentes.csv": "Boletos Divergentes",
+            }
+            titulo_janela = titulos.get(nome_arquivo, nome_arquivo)
+
+            dlg = tk.Toplevel(self)
+            dlg.title(f"Relatório — {titulo_janela} ({nome_arquivo})")
+            dlg.geometry("900x500")
+            dlg.minsize(680, 380)
+            dlg.transient(self)
+
+            self.update_idletasks()
+            x = self.winfo_rootx() + max(20, (self.winfo_width() - 900) // 2)
+            y = self.winfo_rooty() + max(20, (self.winfo_height() - 500) // 2)
+            dlg.geometry(f"+{x}+{y}")
+
+            container = ttk.Frame(dlg, padding=10)
+            container.pack(fill=tk.BOTH, expand=True)
+
+            topo = ttk.Frame(container)
+            topo.pack(fill=tk.X, pady=(0, 8))
+
+            ttk.Label(topo, text="🔍 Buscar:").pack(side=tk.LEFT, padx=(0, 6))
+            var_busca = tk.StringVar()
+            ent_busca = ttk.Entry(topo, textvariable=var_busca, width=32, font=("Menlo", 9))
+            ent_busca.pack(side=tk.LEFT, padx=(0, 10))
+            self._tip(ent_busca, "Filtra linhas por número da nota, contato/origem ou detalhes.")
+
+            lbl_contagem = ttk.Label(topo, text="")
+            lbl_contagem.pack(side=tk.LEFT)
+
+            ttk.Button(
+                topo,
+                text="📂 Abrir no Excel / CSV",
+                command=lambda: self._abrir_caminho_sistema(caminho),
+            ).pack(side=tk.RIGHT)
+
+            frame_tab = ttk.Frame(container)
+            frame_tab.pack(fill=tk.BOTH, expand=True)
+
+            col_ids = [f"col_{i}" for i in range(len(cabecalho))]
+            tree = ttk.Treeview(frame_tab, columns=col_ids, show="headings", selectmode="browse")
+            for idx, nome_col in enumerate(cabecalho):
+                cid = col_ids[idx]
+                tree.heading(cid, text=nome_col)
+                nome_low = nome_col.lower()
+                if "data" in nome_low or "hora" in nome_low:
+                    largura = 145
+                elif "nota" in nome_low:
+                    largura = 110
+                elif "origem" in nome_low or "contato" in nome_low:
+                    largura = 175
+                else:
+                    largura = 360
+                tree.column(cid, width=largura, minwidth=80)
+
+            scroll_y = ttk.Scrollbar(frame_tab, orient=tk.VERTICAL, command=tree.yview)
+            scroll_x = ttk.Scrollbar(frame_tab, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            scroll_y.grid(row=0, column=1, sticky="ns")
+            scroll_x.grid(row=1, column=0, sticky="ew")
+            frame_tab.rowconfigure(0, weight=1)
+            frame_tab.columnconfigure(0, weight=1)
+
+            linhas_atuais = [list(reversed(dados))]
+
+            def renderizar_linhas(*_args):
+                termo = var_busca.get().strip().lower()
+                tree.delete(*tree.get_children())
+                exibidas = 0
+                for idx, linha in enumerate(linhas_atuais[0]):
+                    valores = [linha[i] if i < len(linha) else "" for i in range(len(cabecalho))]
+                    if termo and not any(termo in str(v).lower() for v in valores):
+                        continue
+                    tree.insert("", tk.END, iid=str(idx), values=valores)
+                    exibidas += 1
+                total = len(linhas_atuais[0])
+                lbl_contagem.config(text=f"Exibindo {exibidas} de {total} registro(s)")
+
+            def recarregar_csv():
+                if not caminho.exists():
+                    linhas_atuais[0] = []
+                else:
+                    _, novos_dados = self._ler_linhas_csv_relatorio(caminho)
+                    linhas_atuais[0] = list(reversed(novos_dados))
+                renderizar_linhas()
+
+            def mostrar_detalhes(_event=None):
+                sel = tree.selection()
+                if not sel:
+                    return
+                vals = tree.item(sel[0], "values")
+                detalhes = "\n".join(f"• {cabecalho[i]}: {vals[i]}" for i in range(min(len(cabecalho), len(vals))))
+                messagebox.showinfo(f"Detalhes — {titulo_janela}", detalhes, parent=dlg)
+
+            ttk.Button(topo, text="🔄 Atualizar", command=recarregar_csv).pack(side=tk.RIGHT, padx=(0, 6))
+            tree.bind("<Double-1>", mostrar_detalhes)
+            var_busca.trace_add("write", renderizar_linhas)
+
+            renderizar_linhas()
+            ent_busca.focus_set()
         except Exception as e:
-            messagebox.showerror("Erro", f"Não foi possível abrir o arquivo: {e}")
+            messagebox.showerror("Erro", f"Não foi possível abrir o relatório: {e}")
 
     def _atualizar_status_zap_ui(self, status_zap: str) -> None:
         """Atualiza o selo visual de conexão do WhatsApp na barra superior."""

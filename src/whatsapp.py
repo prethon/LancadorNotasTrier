@@ -625,8 +625,30 @@ class WhatsAppMonitor:
             "aguardava lancamento manual",
             "medicamento controlado) já foi lançada",
             "medicamento controlado) ja foi lancada",
+            "já chegou e foi lançada no sistema",
+            "ja chegou e foi lancada no sistema",
+            "que antes não constava no sistema",
+            "que antes nao constava no sistema",
+            "já foi lançada no sistema",
+            "ja foi lancada no sistema",
+            "a nota ainda não chegou",
+            "a nota ainda nao chegou",
+            "cadastro de itens",
         )
         return any(assinatura in texto_low for assinatura in assinaturas_alerta)
+
+    @staticmethod
+    def _eh_balao_saida_propria(elemento, pre_text: str = "") -> bool:
+        """Identifica se o balão foi enviado pela própria conta do robô (message-out / Você)."""
+        if pre_text and re.search(r"\]\s*voc[eê]\s*:", pre_text, re.IGNORECASE):
+            return True
+        try:
+            eh_out = elemento.evaluate(
+                "el => Boolean(el.classList && el.classList.contains('message-out') || el.closest('.message-out'))"
+            )
+            return isinstance(eh_out, bool) and eh_out
+        except Exception:
+            return False
 
     def _extrair_notas_do_chat_aberto(self, nome_contato: str, checkpoint: Dict[str, Any]) -> Tuple[List[str], List[str]]:
         """Lê os balões da conversa atualmente aberta no #main e enfileira novas notas."""
@@ -712,6 +734,11 @@ class WhatsAppMonitor:
                 novos_ids.append(msg_id)
 
                 if self._eh_mensagem_alerta_bot(texto):
+                    continue
+
+                # Se for mensagem enviada pela própria conta do robô com texto descritivo, ignora
+                # (preserva envio manual caso alguém digite apenas dígitos de NF no aparelho do robô)
+                if self._eh_balao_saida_propria(elemento, pre_text) and re.search(r"[A-Za-zÀ-ÿ]", texto):
                     continue
 
                 # Identifica se há remetente específico gravado no atributo data-pre-plain-text

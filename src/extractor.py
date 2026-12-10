@@ -35,6 +35,14 @@ def extrair_numeros_notas(texto: str) -> List[str]:
         if re.match(r"^\s*\d{1,2}/\d{1,2}/\d{2,4}\s*$", item):
             continue
 
+        # Remove números de telefone formatados (ex: "+55 63 9136-6387", "(63) 99136-6387", "9136-6387")
+        item = re.sub(
+            r"(?:\+?55\s*)?(?:\(\d{2}\)\s*|\b\d{2}\s+)9?\d{4}[-.\s]?\d{4}\b",
+            " ",
+            item,
+        )
+        item = re.sub(r"\b\d{4,5}-\d{4}\b", " ", item)
+
         tem_letras = bool(re.search(r"[A-Za-zÀ-ÿ]", item))
         min_digitos = 4 if tem_letras else 2
 
