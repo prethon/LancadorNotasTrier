@@ -955,6 +955,17 @@ class App(tk.Tk):
         self.btn_apenas_zap.pack(side=tk.LEFT, padx=(0, 8))
         self._tip(self.btn_apenas_zap, "Lê as mensagens do WhatsApp e enfileira notas sem abrir o ERP.")
 
+        self.btn_abrir_zap = ttk.Button(
+            frame_ferramentas,
+            text="📱 Abrir Sessão WhatsApp",
+            command=self._abrir_sessao_whatsapp,
+        )
+        self.btn_abrir_zap.pack(side=tk.LEFT, padx=(0, 8))
+        self._tip(
+            self.btn_abrir_zap,
+            "Abre o navegador na sessão do WhatsApp Web apenas para visualizar ou ler QR Code (não lê nem enfileira notas).",
+        )
+
         self.btn_apenas_erp = ttk.Button(
             frame_ferramentas,
             text="Apenas Lançar ERP",
@@ -1675,6 +1686,8 @@ class App(tk.Tk):
             self.btn_parar.config(state=tk.NORMAL)
             self.btn_ciclo_unico.config(state=tk.DISABLED)
             self.btn_apenas_zap.config(state=tk.DISABLED)
+            if hasattr(self, "btn_abrir_zap"):
+                self.btn_abrir_zap.config(state=tk.DISABLED)
             self.btn_apenas_erp.config(state=tk.DISABLED)
             self.btn_testar_nota.config(state=tk.DISABLED)
             if hasattr(self, "btn_conferir_sem_cad"):
@@ -1687,6 +1700,8 @@ class App(tk.Tk):
             self.btn_parar.config(state=tk.DISABLED)
             self.btn_ciclo_unico.config(state=tk.NORMAL)
             self.btn_apenas_zap.config(state=tk.NORMAL)
+            if hasattr(self, "btn_abrir_zap"):
+                self.btn_abrir_zap.config(state=tk.NORMAL)
             self.btn_apenas_erp.config(state=tk.NORMAL)
             self.btn_testar_nota.config(state=tk.NORMAL)
             if hasattr(self, "btn_conferir_sem_cad"):
@@ -2107,6 +2122,29 @@ class App(tk.Tk):
             print("[Painel] Verificação do WhatsApp concluída.")
 
         self._iniciar_tarefa(zap, "Lendo WhatsApp...")
+
+    def _abrir_sessao_whatsapp(self):
+        """Abre a sessão salva do WhatsApp Web em modo visível sem ler nem enfileirar notas."""
+        def abrir_zap():
+            print("[Painel] Abrindo sessão do WhatsApp Web (somente visualização/QR Code)...")
+            with WhatsAppMonitor(headless=False) as zap:
+                conectado = zap.abrir_e_garantir_login()
+                self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
+                if conectado:
+                    print("[Painel] 📱 WhatsApp Web aberto. Feche a janela do navegador ou clique em 'Parar' quando terminar.")
+                else:
+                    print("[Painel] 📱 Janela do WhatsApp aberta (aguardando login/QR Code). Feche a janela ou clique em 'Parar' para sair.")
+
+                while not self.evento_parar.is_set():
+                    try:
+                        if not zap.page or zap.page.is_closed():
+                            break
+                        zap.page.wait_for_timeout(500)
+                    except Exception:
+                        break
+            print("[Painel] Sessão do WhatsApp Web encerrada.")
+
+        self._iniciar_tarefa(abrir_zap, "Sessão WhatsApp Aberta")
 
     def _executar_apenas_erp(self):
         self._salvar_configuracoes_interface()
