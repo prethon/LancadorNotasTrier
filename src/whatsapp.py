@@ -1165,7 +1165,10 @@ class WhatsAppMonitor:
                         txt = cand.inner_text()
                     except Exception:
                         txt = ""
-                    if txt and self._eh_mensagem_alerta_bot(txt):
+                    if txt and (
+                        self._eh_mensagem_alerta_bot(txt)
+                        or (self._eh_balao_saida_propria(cand) and re.search(r"[A-Za-zÀ-ÿ]", txt))
+                    ):
                         continue
                     return cand
             return None
@@ -1310,6 +1313,28 @@ class WhatsAppMonitor:
             print(f"[WhatsApp] Aviso ao responder à mensagem da NF {numero_nota}: {err}")
             return False
 
+    @staticmethod
+    def _balao_tem_joinha_visivel(alvo) -> bool:
+        """Confirma se existe um selo de reação 👍 realmente visível no balão."""
+        try:
+            reacoes = alvo.locator(
+                "button[aria-label*='👍'], [role='button'][aria-label*='👍'], "
+                "[aria-label*='reação 👍' i], [aria-label*='reagiu com 👍' i], "
+                "img[alt='👍'], [data-emoji='👍']"
+            )
+            qtd = reacoes.count()
+            if not isinstance(qtd, int) or qtd <= 0:
+                return False
+            for idx in range(qtd):
+                try:
+                    if reacoes.nth(idx).is_visible() is True:
+                        return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            return False
+
     def reagir_mensagem_nota_lancada(self, numero_nota: str, origem_contato: Optional[str] = None) -> bool:
         """
         Localiza a mensagem correspondente à nota lançada no WhatsApp Web
@@ -1325,6 +1350,10 @@ class WhatsAppMonitor:
 
             alvo.scroll_into_view_if_needed()
             time.sleep(0.3)
+
+            if self._balao_tem_joinha_visivel(alvo):
+                print(f"[WhatsApp] 👍 NF {numero_nota} já possui reação 👍 visível no chat.")
+                return True
 
             # Move o ponteiro para o canto antes para limpar tooltips residuais de reações anteriores
             try:
@@ -1404,17 +1433,20 @@ class WhatsAppMonitor:
 
             if coords_joinha:
                 self.page.mouse.click(coords_joinha["x"], coords_joinha["y"])
-                time.sleep(0.6)
                 try:
                     self.page.mouse.move(10, 10)
                 except Exception:
                     pass
 
-                # Confirma dentro do próprio balão se a reação 👍 apareceu de fato
-                reacao_no_balao = alvo.locator(
-                    "[aria-label*='reação'], [aria-label*='👍'], img[alt='👍'], [data-emoji='👍']"
-                )
-                if reacao_no_balao.count() > 0:
+                # Aguarda e confirma dentro do próprio balão se o selo 👍 apareceu visível
+                confirmou_joinha = False
+                for _ in range(4):
+                    time.sleep(0.4)
+                    if self._balao_tem_joinha_visivel(alvo):
+                        confirmou_joinha = True
+                        break
+
+                if confirmou_joinha:
                     # Mantém o chat rolado para o final (mensagens mais recentes) após reagir
                     try:
                         self.page.evaluate("""() => {
