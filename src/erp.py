@@ -1589,11 +1589,17 @@ class ERPLancador:
             print(f"[ERP - Aviso] Falha ao reconsultar status real da NF {numero_nota}: {err_ver}")
             return None
 
-    def verificar_nota_ja_importada(self, numero_nota: str) -> Optional[bool]:
+    def verificar_status_nota_no_erp(
+        self,
+        numero_nota: str,
+        verificar_nao_importadas: bool = True,
+    ) -> Optional[str]:
         """
-        Consulta na aba 'Importadas' do Rec_1020 se uma nota (ex: que estava em s/ Cadastro)
-        já foi cadastrada e lançada manualmente no ERP.
-        Retorna True se constar em Importadas, False caso contrário, ou None se o ERP falhar.
+        Consulta na tela Rec_1020 o estado atual da NF:
+        - 'importada': consta na aba 'Importadas'
+        - 'nao_importada': consta na aba 'Não Importadas' (pronta para lançamento)
+        - 'ausente': não encontrada no ERP
+        - None: falha técnica/sessão ao consultar
         """
         try:
             if not self.verificar_ou_recuperar_sessao():
@@ -1614,17 +1620,28 @@ class ERPLancador:
                 return None
 
             if not self._preencher_filtro_nota(campo_nota, str(numero_nota).strip()):
-                return False
+                return "ausente"
 
             self._aguardar_carregamento_erp(timeout_segundos=10.0)
             self._selecionar_filtro("Importadas")
             self.page.get_by_role("button", name="Consultar [F3]").first.click()
             time.sleep(1.5)
             self._aguardar_carregamento_erp(timeout_segundos=15.0)
-            return self.page.get_by_role("button", name="Submit").count() > 0
+            if self.page.get_by_role("button", name="Submit").count() > 0:
+                return "importada"
+
+            if verificar_nao_importadas:
+                self._selecionar_filtro("Não Importadas")
+                self.page.get_by_role("button", name="Consultar [F3]").first.click()
+                time.sleep(1.5)
+                self._aguardar_carregamento_erp(timeout_segundos=15.0)
+                if self.page.get_by_role("button", name="Submit").count() > 0:
+                    return "nao_importada"
+
+            return "ausente"
         except Exception as err:
-            print(f"[ERP - Aviso] Falha ao verificar NF {numero_nota} em Importadas: {err}")
-            registrar_excecao_log(f"ERP verificar_nota_ja_importada NF {numero_nota}", err)
+            print(f"[ERP - Aviso] Falha ao verificar NF {numero_nota} no ERP: {err}")
+            registrar_excecao_log(f"ERP verificar_status_nota_no_erp NF {numero_nota}", err)
             salvar_screenshot_diagnostico(
                 self.page,
                 f"erp_conferencia_{numero_nota}",
@@ -1639,6 +1656,17 @@ class ERPLancador:
                 self._limpar_filtros_tela()
             except Exception:
                 pass
+
+    def verificar_nota_ja_importada(self, numero_nota: str) -> Optional[bool]:
+        """
+        Consulta na aba 'Importadas' do Rec_1020 se uma nota (ex: que estava em s/ Cadastro)
+        já foi cadastrada e lançada manualmente no ERP.
+        Retorna True se constar em Importadas, False caso contrário, ou None se o ERP falhar.
+        """
+        status_erp = self.verificar_status_nota_no_erp(numero_nota, verificar_nao_importadas=False)
+        if status_erp is None:
+            return None
+        return status_erp == "importada"
 
     def _registrar_falha_segura(
         self,

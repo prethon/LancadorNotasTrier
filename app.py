@@ -1470,11 +1470,59 @@ class App(tk.Tk):
                 "Não há notas com erro para reprocessar no momento.",
             )
 
+    @staticmethod
+    def _filtrar_inexistentes_recentes(notas: list, max_horas: int = 48) -> list:
+        """Mantém apenas notas 'nota_inexistente' criadas nas últimas max_horas para rechecagem."""
+        limite_dt = datetime.now() - timedelta(hours=max_horas)
+        recentes = []
+        for nota in notas:
+            criado_raw = str(nota.get("criado_em") or "").strip()
+            if not criado_raw:
+                recentes.append(nota)
+                continue
+            try:
+                if datetime.fromisoformat(criado_raw) >= limite_dt:
+                    recentes.append(nota)
+            except ValueError:
+                recentes.append(nota)
+        return recentes
+
+    @staticmethod
+    def _notificar_conciliacao_whatsapp(zap_inst, nota: dict, msg_citada: str, desc_direta: str) -> None:
+        """Responde no WhatsApp quando uma nota pendente é confirmada como lançada (ou enfileira na outbox)."""
+        if zap_inst is None:
+            return
+        num = nota["numero_nota"]
+        origem = nota["origem_contato"]
+        chat_reacao = nota.get("chat_origem") or origem
+        remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
+        msg_direta = f"✅ A *NF {num}*{remetente_info}, {desc_direta}, já foi lançada no sistema!"
+        enviou_resp = False
+        try:
+            enviou_resp = bool(
+                zap_inst.responder_mensagem_nota(
+                    num,
+                    msg_citada,
+                    origem_contato=chat_reacao,
+                    mensagem_fallback=msg_direta,
+                    max_rolagens=4,
+                )
+            )
+        except Exception as err_resp:
+            print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
+        if not enviou_resp:
+            enfileirar_pendencia_whatsapp(
+                "resposta",
+                chat_reacao,
+                numero_nota=num,
+                mensagem=msg_citada,
+                mensagem_fallback=msg_direta,
+            )
+
     def _conciliar_notas_sem_cadastro(self, erp_inst: ERPLancador, zap_inst=None) -> int:
         """
-        Verifica no ERP (aba 'Importadas') se notas em 's/ Cadastro' ou 'Controlados'
-        já foram lançadas manualmente. Em caso positivo, atualiza para 'lancado',
-        remove do CSV pendente e responde no grupo do WhatsApp se possível.
+        Verifica no ERP se notas em 's/ Cadastro', 'Controlados' ou 'Inexistentes' (últimas 48h)
+        já foram lançadas manualmente (Importadas) ou chegaram em 'Não Importadas' para lançamento.
         """
         pendencias_config = (
             (
@@ -1517,32 +1565,38 @@ class App(tk.Tk):
                     print(f"[Painel] ✅ NF {num} encontrada em Importadas! Removida de '{rotulo}' e marcada como Lançada.")
                     resolvidas += 1
                     self.after(0, self._atualizar_metricas)
+                    self._notificar_conciliacao_whatsapp(zap_inst, nota, msg_citada, desc_direta)
 
-                    if zap_inst is not None:
-                        chat_reacao = nota.get("chat_origem") or origem
-                        remetente_info = f" (de {origem})" if origem and origem != chat_reacao else ""
-                        msg_direta = f"✅ A *NF {num}*{remetente_info}, {desc_direta}, já foi lançada no sistema!"
-                        enviou_resp = False
-                        try:
-                            enviou_resp = bool(
-                                zap_inst.responder_mensagem_nota(
-                                    num,
-                                    msg_citada,
-                                    origem_contato=chat_reacao,
-                                    mensagem_fallback=msg_direta,
-                                    max_rolagens=4,
-                                )
-                            )
-                        except Exception as err_resp:
-                            print(f"[WhatsApp] Aviso ao responder confirmação na NF {num}: {err_resp}")
-                        if not enviou_resp:
-                            enfileirar_pendencia_whatsapp(
-                                "resposta",
-                                chat_reacao,
-                                numero_nota=num,
-                                mensagem=msg_citada,
-                                mensagem_fallback=msg_direta,
-                            )
+        notas_inexistentes = self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente"))
+        if notas_inexistentes:
+            print(f"[Painel] 🔍 Conferindo {len(notas_inexistentes)} nota(s) em 'Inexistentes' (últimas 48h) no ERP...")
+            for nota in notas_inexistentes:
+                if self.evento_parar.is_set():
+                    return resolvidas
+                num = nota["numero_nota"]
+                origem = nota["origem_contato"]
+                id_unico = nota["id_unico"]
+
+                status_erp = erp_inst.verificar_status_nota_no_erp(num, verificar_nao_importadas=True)
+                if status_erp == "importada":
+                    atualizar_status_nota(id_unico, "lancado", None)
+                    remover_nota_do_relatorio("notas_inexistentes.csv", num)
+                    registrar_nota_lancada(num, origem, "Nota antes inexistente encontrada em Importadas")
+                    print(f"[Painel] ✅ NF {num} (antes Inexistente) já consta em Importadas! Marcada como Lançada.")
+                    resolvidas += 1
+                    self.after(0, self._atualizar_metricas)
+                    self._notificar_conciliacao_whatsapp(
+                        zap_inst,
+                        nota,
+                        "✅ Essa nota já chegou e foi lançada no sistema.",
+                        "que antes não constava no sistema",
+                    )
+                elif status_erp == "nao_importada":
+                    reabrir_nota_por_numero(num)
+                    remover_nota_do_relatorio("notas_inexistentes.csv", num)
+                    print(f"[Painel] 📥 NF {num} (antes Inexistente) chegou em Não Importadas! Recolocada na fila para lançamento.")
+                    resolvidas += 1
+                    self.after(0, self._atualizar_metricas)
 
         return resolvidas
 
@@ -1552,11 +1606,12 @@ class App(tk.Tk):
         total_aguardando = (
             len(obter_notas_por_status("produto_sem_cadastro"))
             + len(obter_notas_por_status("medicamento_controlado"))
+            + len(self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente")))
         )
         if total_aguardando == 0:
             messagebox.showinfo(
                 "Conferir Pendentes Manuais",
-                "Não há notas em 's/ Cadastro' ou 'Controlados' para conferir no momento.",
+                "Não há notas em 's/ Cadastro', 'Controlados' ou 'Inexistentes' (48h) para conferir no momento.",
             )
             return
 
@@ -1574,6 +1629,7 @@ class App(tk.Tk):
             restantes = (
                 len(obter_notas_por_status("produto_sem_cadastro"))
                 + len(obter_notas_por_status("medicamento_controlado"))
+                + len(self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente")))
             )
             self.after(
                 0,
