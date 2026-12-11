@@ -820,8 +820,8 @@ class ERPLancador:
 
             self._fechar_iframe_ou_sair()
             try:
-                if self.page and self._modal_visivel_aberto(incluir_iframe=True):
-                    print("[ERP] Modal/iframe persistente após falha; recarregando tela do ERP...")
+                if self.page and (self._modal_visivel_aberto(incluir_iframe=True) or self._eh_loading_erp_ativo()):
+                    print("[ERP] Modal/loading persistente após falha; recarregando tela do ERP...")
                     self._recarregar_e_reautenticar()
             except Exception as rec_err:
                 print(f"[ERP - Aviso] Falha ao resetar tela pós-erro: {rec_err}")
@@ -917,12 +917,26 @@ class ERPLancador:
             time.sleep(0.4)
         return not self._eh_loading_erp_ativo()
 
+    def _garantir_sem_loading_ou_recarregar(self, timeout_segundos: float = 20.0) -> bool:
+        """
+        Aguarda #divLoading/.modal_loading sumir; se continuar travado além do timeout,
+        recarrega e reautentica a tela Rec_1020 para destravar o ERP. Retorna True se houve reload.
+        """
+        if self._aguardar_carregamento_erp(timeout_segundos=timeout_segundos):
+            return False
+        print("[ERP - Auto-Recuperação] Loading (.modal_loading/#divLoading) travado na tela; recarregando Rec_1020...")
+        try:
+            self._recarregar_e_reautenticar()
+        except Exception as err_rec:
+            print(f"[ERP - Auto-Recuperação] Aviso ao recarregar após loading travado: {err_rec}")
+        return True
+
     def _garantir_campo_nota_visivel(self):
         """
         Garante que o campo 'Número nota fiscal' esteja visível, aguardando eventual
         #divLoading/.modal_loading e desbloqueando autenticação secundária ou modal residual antes de clicar em 'Filtros Avançados'.
         """
-        self._aguardar_carregamento_erp(timeout_segundos=35.0)
+        self._garantir_sem_loading_ou_recarregar(timeout_segundos=20.0)
         campo_nota = self._obter_campo_nota()
         precisa_abrir_filtros = (campo_nota.count() == 0)
         if not precisa_abrir_filtros:
@@ -934,7 +948,7 @@ class ERPLancador:
             return campo_nota
 
         for tentativa in range(2):
-            self._aguardar_carregamento_erp(timeout_segundos=35.0)
+            self._garantir_sem_loading_ou_recarregar(timeout_segundos=20.0)
             try:
                 if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                     self.verificar_ou_recuperar_sessao()
@@ -949,7 +963,7 @@ class ERPLancador:
             filtros = self.page.get_by_text("Filtros Avançados")
             if filtros.count() > 0:
                 try:
-                    self._aguardar_carregamento_erp(timeout_segundos=35.0)
+                    self._garantir_sem_loading_ou_recarregar(timeout_segundos=20.0)
                     filtros.first.click(timeout=10000)
                     time.sleep(0.5)
                     break
@@ -958,8 +972,7 @@ class ERPLancador:
                         if self.page.get_by_role("textbox", name="Usuário*").count() > 0:
                             self.verificar_ou_recuperar_sessao()
                         elif self._eh_loading_erp_ativo():
-                            if not self._aguardar_carregamento_erp(timeout_segundos=35.0):
-                                self._recarregar_e_reautenticar()
+                            self._garantir_sem_loading_ou_recarregar(timeout_segundos=20.0)
                         else:
                             self._recarregar_e_reautenticar()
                     else:
@@ -1240,7 +1253,18 @@ class ERPLancador:
         num_str = str(numero_nota).strip()
         num_sem_zero = num_str.lstrip("0") or num_str
 
-        campo_nota.first.click()
+        if self._garantir_sem_loading_ou_recarregar(timeout_segundos=20.0):
+            campo_nota = self._garantir_campo_nota_visivel()
+
+        try:
+            campo_nota.first.click()
+        except Exception as err_click:
+            if self._eh_loading_erp_ativo() or "intercepts pointer events" in str(err_click).lower():
+                self._recarregar_e_reautenticar()
+                campo_nota = self._garantir_campo_nota_visivel()
+                campo_nota.first.click()
+            else:
+                raise
         campo_nota.first.fill(num_str)
         campo_nota.first.press("Enter")
         time.sleep(1.2)
@@ -1648,6 +1672,11 @@ class ERPLancador:
                 diretorio=ERROS_PRINTS_DIR,
                 rotulo_log="ERP",
             )
+            try:
+                if self.page and (self._modal_visivel_aberto(incluir_iframe=True) or self._eh_loading_erp_ativo()):
+                    self._recarregar_e_reautenticar()
+            except Exception:
+                pass
             return None
         finally:
             try:
