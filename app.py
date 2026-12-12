@@ -1536,7 +1536,91 @@ class App(tk.Tk):
         frame_rodape = ttk.Frame(container)
         frame_rodape.pack(fill=tk.X)
 
-        ttk.Button(frame_rodape, text="🗑️ Remover Selecionada", command=remover_selecionado).pack(side=tk.LEFT)
+        ttk.Button(frame_rodape, text="🗑️ Remover Selecionada", command=remover_selecionado).pack(side=tk.LEFT, padx=(0, 8))
+
+        def testar_envio_agora():
+            texto_teste = txt_msg.get("1.0", tk.END).replace("\r\n", "\n").strip()
+            if not texto_teste:
+                ativos = [a["texto"] for a in avisos_edicao if a.get("ativo", True) and str(a.get("texto", "")).strip()]
+                if ativos:
+                    texto_teste = ativos[0]
+            if not texto_teste:
+                messagebox.showwarning(
+                    "Sem Mensagem",
+                    "Digite um aviso no editor ou cadastre pelo menos 1 aviso ativo antes de testar.",
+                    parent=dlg,
+                )
+                return
+
+            destino_teste = var_destino.get().strip() or (self._chat_alvo_cache or "").strip()
+            if not destino_teste:
+                messagebox.showwarning(
+                    "Sem Destino",
+                    "Informe 'Grupo/Chat (opcional)' ou configure o 'Grupo Exclusivo' antes de testar.",
+                    parent=dlg,
+                )
+                return
+
+            # Atualiza configuração em memória antes de enviar para o leitor do robô ignorar a mensagem
+            avisos_temp = list(avisos_edicao)
+            if not any(a.get("texto") == texto_teste for a in avisos_temp):
+                avisos_temp.append({"texto": texto_teste, "ativo": True})
+            self._definir_config_avisos(avisos_temp, var_horarios.get().strip(), var_destino.get())
+
+            if self.esta_executando:
+                enfileirar_pendencia_whatsapp("alerta", destino_teste, mensagem=texto_teste)
+                print(f"[WhatsApp - Teste Aviso] Aviso enfileirado para envio no próximo ciclo em '{destino_teste}'.")
+                messagebox.showinfo(
+                    "Teste Agendado",
+                    f"A automação já está rodando.\nO aviso de teste foi enviado para a fila e sairá em '{destino_teste}' no próximo ciclo!",
+                    parent=dlg,
+                )
+                return
+
+            btn_testar_aviso.config(state=tk.DISABLED, text="⏳ Enviando...")
+            headless_atual = not self.var_modo_teste.get()
+            ignorar_atual = self._ignorar_cache
+            chat_alvo_atual = self._chat_alvo_cache
+
+            def tarefa_teste():
+                ok = False
+                erro_msg = ""
+                try:
+                    with WhatsAppMonitor(
+                        headless=headless_atual,
+                        chats_ignorar=ignorar_atual,
+                        chat_alvo=chat_alvo_atual,
+                        avisos_grupo=avisos_temp,
+                    ) as zap_teste:
+                        if zap_teste.abrir_e_garantir_login():
+                            ok = bool(zap_teste.enviar_alerta(destino_teste, texto_teste))
+                        else:
+                            erro_msg = "WhatsApp não autenticou (verifique o QR Code)."
+                except Exception as exc:
+                    erro_msg = str(exc)
+
+                def finalizar():
+                    if dlg.winfo_exists():
+                        btn_testar_aviso.config(state=tk.NORMAL, text="🧪 Testar Envio Agora")
+                        pai_msg = dlg
+                    else:
+                        pai_msg = self
+                    if ok:
+                        messagebox.showinfo("Teste Enviado", f"Aviso enviado com sucesso para '{destino_teste}'!", parent=pai_msg)
+                    else:
+                        messagebox.showerror(
+                            "Falha no Teste",
+                            erro_msg or f"Não foi possível enviar o aviso para '{destino_teste}'.",
+                            parent=pai_msg,
+                        )
+
+                self.after(0, finalizar)
+
+            threading.Thread(target=tarefa_teste, daemon=True).start()
+
+        btn_testar_aviso = ttk.Button(frame_rodape, text="🧪 Testar Envio Agora", command=testar_envio_agora)
+        btn_testar_aviso.pack(side=tk.LEFT)
+        self._tip(btn_testar_aviso, "Envia imediatamente o texto do editor (ou o primeiro aviso ativo) para validar formatação e emojis.")
 
         def salvar_e_fechar():
             if txt_msg.get("1.0", tk.END).strip():
