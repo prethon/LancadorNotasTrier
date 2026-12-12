@@ -649,21 +649,36 @@ class WhatsAppMonitor:
         if avisos:
             norm_balao = normalizar_texto_comparacao(texto)
             if norm_balao:
+                palavras_balao = set(norm_balao.split())
                 for aviso in avisos:
                     raw_aviso = aviso.get("texto", "") if isinstance(aviso, dict) else str(aviso)
                     norm_aviso = normalizar_texto_comparacao(raw_aviso)
-                    if norm_aviso and (norm_aviso in norm_balao or norm_balao == norm_aviso):
+                    if not norm_aviso:
+                        continue
+                    if norm_aviso in norm_balao or norm_balao == norm_aviso:
                         return True
+                    palavras_aviso = norm_aviso.split()
+                    if len(palavras_aviso) >= 4:
+                        comuns = sum(1 for p in palavras_aviso if p in palavras_balao)
+                        if (comuns / len(palavras_aviso)) >= 0.8:
+                            return True
         return False
 
     @staticmethod
     def _eh_balao_saida_propria(elemento, pre_text: str = "") -> bool:
-        """Identifica se o balão foi enviado pela própria conta do robô (message-out / Você)."""
+        """Identifica se o balão foi enviado pela própria conta do robô (message-out / true_ / Você)."""
         if pre_text and re.search(r"\]\s*voc[eê]\s*:", pre_text, re.IGNORECASE):
             return True
         try:
             eh_out = elemento.evaluate(
-                "el => Boolean(el.classList && el.classList.contains('message-out') || el.closest('.message-out'))"
+                """el => {
+                    if (el.classList && el.classList.contains('message-out')) return true;
+                    if (el.closest('.message-out')) return true;
+                    const row = el.closest('[data-id]') || el;
+                    const dataId = (row.getAttribute && row.getAttribute('data-id')) || '';
+                    if (dataId.startsWith('true_')) return true;
+                    return Boolean(row.querySelector("[data-icon='msg-check'], [data-icon='msg-dblcheck'], [data-icon='msg-time']"));
+                }"""
             )
             return isinstance(eh_out, bool) and eh_out
         except Exception:

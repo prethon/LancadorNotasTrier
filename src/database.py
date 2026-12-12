@@ -315,6 +315,46 @@ def reabrir_nota_por_numero(numero_nota: str) -> int:
     return atualizados
 
 
+def excluir_nota_por_numero(numero_nota: str, status_alvo: Optional[str] = None) -> int:
+    """
+    Remove do banco local registros de uma NF específica (opcionalmente filtrando por status).
+    Retorna a quantidade de registros removidos.
+    """
+    init_db()
+    num_limpo = (numero_nota or "").strip()
+    if not num_limpo:
+        return 0
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if status_alvo:
+            cursor.execute(
+                "DELETE FROM notas WHERE numero_nota = ? AND status = ?",
+                (num_limpo, status_alvo.strip()),
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM notas WHERE numero_nota = ?",
+                (num_limpo,),
+            )
+        removidos = cursor.rowcount
+        conn.commit()
+        return removidos
+
+
+def excluir_nota_por_id(id_unico: str) -> int:
+    """Remove do banco local o registro correspondente ao id_unico informado."""
+    init_db()
+    chave = (id_unico or "").strip()
+    if not chave:
+        return 0
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM notas WHERE id_unico = ?", (chave,))
+        removidos = cursor.rowcount
+        conn.commit()
+        return removidos
+
+
 def obter_notas_pendentes(
     limite: Optional[int] = None,
     incluir_em_cooldown: bool = False,

@@ -68,6 +68,8 @@ from src.database import (
     get_connection,
     reprocessar_erros,
     reabrir_nota_por_numero,
+    excluir_nota_por_numero,
+    excluir_nota_por_id,
     compactar_wal,
     enfileirar_pendencia_whatsapp,
     obter_pendencias_whatsapp,
@@ -676,9 +678,21 @@ class App(tk.Tk):
         frame_fila = ttk.LabelFrame(frame_paineis, text=" 📋 Fila de Notas Pendentes ", padding=8)
         frame_fila.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
 
-        lbl_info_fila = ttk.Label(frame_fila, text="Total na fila: 0", font=("Arial", 9, "italic"))
-        lbl_info_fila.pack(side=tk.BOTTOM, anchor=tk.W, pady=(6, 0))
-        self.lbl_info_fila = lbl_info_fila
+        frame_rodape_fila = ttk.Frame(frame_fila)
+        frame_rodape_fila.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        self.lbl_info_fila = ttk.Label(frame_rodape_fila, text="Total na fila: 0", font=("Arial", 9, "italic"))
+        self.lbl_info_fila.pack(side=tk.LEFT)
+        btn_remover_fila = ttk.Button(
+            frame_rodape_fila,
+            text="🗑️ Remover",
+            command=self._remover_pendente_selecionada,
+        )
+        btn_remover_fila.pack(side=tk.RIGHT)
+        self._tip(
+            btn_remover_fila,
+            "Remove da fila local a nota selecionada acima (útil para números capturados por engano).",
+        )
+        self._pendentes_ids_visiveis = []
 
         self.list_pendentes = tk.Listbox(
             frame_fila,
@@ -691,6 +705,7 @@ class App(tk.Tk):
             bd=1,
             height=10,
         )
+        self.list_pendentes.bind("<Delete>", lambda _e: self._remover_pendente_selecionada())
         scrollbar_fila = ttk.Scrollbar(frame_fila, orient=tk.VERTICAL, command=self.list_pendentes.yview)
         self.list_pendentes.config(yscrollcommand=scrollbar_fila.set)
         scrollbar_fila.pack(side=tk.RIGHT, fill=tk.Y)
@@ -2097,6 +2112,25 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir o log de erros: {e}")
 
+    def _remover_pendente_selecionada(self):
+        """Remove manualmente uma nota selecionada da fila de pendentes."""
+        sel = self.list_pendentes.curselection()
+        if not sel:
+            messagebox.showinfo("Seleção", "Selecione uma nota na 'Fila de Notas Pendentes' para remover.")
+            return
+        idx = int(sel[0])
+        texto_item = self.list_pendentes.get(idx)
+        id_unico = self._pendentes_ids_visiveis[idx] if 0 <= idx < len(self._pendentes_ids_visiveis) else ""
+        if not messagebox.askyesno(
+            "Remover da Fila",
+            f"Deseja remover da fila local o item selecionado?\n\n{texto_item}",
+        ):
+            return
+        removidos = excluir_nota_por_id(id_unico) if id_unico else 0
+        if removidos > 0:
+            print(f"[Painel] 🗑️ Item removido da fila local: {texto_item}")
+            self._atualizar_metricas()
+
     @staticmethod
     def _ler_linhas_csv_relatorio(caminho: Path) -> tuple:
         """Lê cabeçalho e linhas de um CSV de relatório (utf-8-sig, ';' ou ',')."""
@@ -2165,6 +2199,22 @@ class App(tk.Tk):
                 command=lambda: self._abrir_caminho_sistema(caminho),
             ).pack(side=tk.RIGHT)
 
+            status_por_arquivo = {
+                "notas_lancadas.csv": "lancado",
+                "duplicidades.csv": "duplicada_erp",
+                "notas_inexistentes.csv": "nota_inexistente",
+                "produtos_sem_cadastro.csv": "produto_sem_cadastro",
+                "medicamentos_controlados.csv": "medicamento_controlado",
+                "outros_erros.csv": "erro",
+                "notas_sem_boleto.csv": None,
+                "boletos_divergentes.csv": None,
+            }
+            status_db_alvo = status_por_arquivo.get(nome_arquivo)
+            idx_col_num = next(
+                (i for i, col in enumerate(cabecalho) if "numero" in col.lower() and "nota" in col.lower()),
+                1 if len(cabecalho) > 1 else 0,
+            )
+
             frame_tab = ttk.Frame(container)
             frame_tab.pack(fill=tk.BOTH, expand=True)
 
@@ -2224,8 +2274,37 @@ class App(tk.Tk):
                 detalhes = "\n".join(f"• {cabecalho[i]}: {vals[i]}" for i in range(min(len(cabecalho), len(vals))))
                 messagebox.showinfo(f"Detalhes — {titulo_janela}", detalhes, parent=dlg)
 
+            def excluir_selecionada(_event=None):
+                sel = tree.selection()
+                if not sel:
+                    messagebox.showinfo("Seleção", "Selecione uma linha do relatório para excluir.", parent=dlg)
+                    return
+                vals = tree.item(sel[0], "values")
+                num_nf = str(vals[idx_col_num]).strip() if idx_col_num < len(vals) else ""
+                if not num_nf:
+                    return
+                msg_extra = (
+                    "\n(Apenas o registro financeiro será removido do CSV; o status de lançada permanece no banco.)"
+                    if status_db_alvo is None
+                    else "\n(Será removida deste relatório e do banco local para não ser reprocessada.)"
+                )
+                if not messagebox.askyesno(
+                    "Excluir Nota do Relatório",
+                    f"Deseja excluir a NF {num_nf} de '{titulo_janela}'?{msg_extra}",
+                    parent=dlg,
+                ):
+                    return
+                remover_nota_do_relatorio(nome_arquivo, num_nf)
+                if status_db_alvo is not None:
+                    excluir_nota_por_numero(num_nf, status_alvo=status_db_alvo)
+                print(f"[Painel] 🗑️ NF {num_nf} excluída manualmente de '{nome_arquivo}'.")
+                recarregar_csv()
+                self._atualizar_metricas()
+
             ttk.Button(topo, text="🔄 Atualizar", command=recarregar_csv).pack(side=tk.RIGHT, padx=(0, 6))
+            ttk.Button(topo, text="🗑️ Excluir Selecionada", command=excluir_selecionada).pack(side=tk.RIGHT, padx=(0, 6))
             tree.bind("<Double-1>", mostrar_detalhes)
+            tree.bind("<Delete>", excluir_selecionada)
             var_busca.trace_add("write", renderizar_linhas)
 
             renderizar_linhas()
@@ -3040,10 +3119,17 @@ class App(tk.Tk):
             self.card_sem_boleto.config(text=str(tot_sem_boleto))
             self.card_boletos_div.config(text=str(tot_boletos_div))
 
-            # Atualizar Lista Visual da Fila de Pendentes
+            # Atualizar Lista Visual da Fila de Pendentes (preservando seleção atual)
+            sel_atual = self.list_pendentes.curselection()
+            id_selecionado = (
+                self._pendentes_ids_visiveis[sel_atual[0]]
+                if sel_atual and 0 <= sel_atual[0] < len(self._pendentes_ids_visiveis)
+                else None
+            )
             pendentes = obter_notas_pendentes(incluir_em_cooldown=True)
+            self._pendentes_ids_visiveis = [nota.get("id_unico", "") for nota in pendentes]
             self.list_pendentes.delete(0, tk.END)
-            for nota in pendentes:
+            for idx_p, nota in enumerate(pendentes):
                 num = nota.get("numero_nota", "")
                 origem = nota.get("origem_contato", "WhatsApp")
                 if nota.get("status") == "aguardando_retry":
@@ -3057,6 +3143,8 @@ class App(tk.Tk):
                     )
                 else:
                     self.list_pendentes.insert(tk.END, f"• NF {num}  ({origem})")
+                if id_selecionado and nota.get("id_unico") == id_selecionado:
+                    self.list_pendentes.selection_set(idx_p)
 
             self.lbl_info_fila.config(text=f"Total na fila: {len(pendentes)}")
 

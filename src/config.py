@@ -154,10 +154,11 @@ WHATSAPP_AVISOS_DESTINO = os.getenv("WHATSAPP_AVISOS_DESTINO", "").strip()
 
 
 def normalizar_texto_comparacao(texto: str) -> str:
-    """Normaliza texto removendo formatação do WhatsApp (*, _, ~, `) e símbolos/emojis para comparação segura."""
+    """Normaliza texto removendo emojis de tecla (1️⃣..9️⃣), formatação (*, _, ~, `) e símbolos."""
     if not texto:
         return ""
-    limpo = re.sub(r"[*_~`]+", "", str(texto)).lower()
+    sem_keycaps = re.sub(r"[0-9#*]\ufe0f?\u20e3", " ", str(texto))
+    limpo = re.sub(r"[*_~`]+", "", sem_keycaps).lower()
     tokens = re.findall(r"[0-9a-zà-ÿ]+", limpo)
     return " ".join(tokens)
 
