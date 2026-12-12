@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 from dotenv import load_dotenv
@@ -33,6 +34,7 @@ LIMITE_NOTAS_POR_EXECUCAO = int(os.getenv("LIMITE_NOTAS_POR_EXECUCAO", "1"))
 INTERVALO_MONITORAMENTO_SEGUNDOS = int(os.getenv("INTERVALO_MONITORAMENTO_SEGUNDOS", "10"))
 INTERVALO_CONCILIACAO_MINUTOS = max(0, int(os.getenv("INTERVALO_CONCILIACAO_MINUTOS", "30") or "30"))
 INTERVALO_RELATORIO_MINUTOS = max(0, int(os.getenv("INTERVALO_RELATORIO_MINUTOS", "60") or "60"))
+LIMITE_RECHECAGEM_HORAS = max(0, int(os.getenv("LIMITE_RECHECAGEM_HORAS", "48") or "48"))
 
 # Alertas de emergência por E-mail (SMTP - opcional)
 EMAIL_SMTP_HOST = os.getenv("EMAIL_SMTP_HOST", "smtp.gmail.com").strip()
@@ -143,6 +145,87 @@ def formatar_resumo_regras_alertas(regras: List[Dict[str, Any]]) -> str:
     if len(trechos) <= 2:
         return ", ".join(trechos)
     return f"{len(ativos)} contatos: {', '.join(trechos[:2])} (+{len(ativos) - 2})"
+
+
+# Avisos periódicos programados para o grupo do WhatsApp
+WHATSAPP_AVISOS_REGRAS = os.getenv("WHATSAPP_AVISOS_REGRAS", "").strip()
+WHATSAPP_AVISOS_HORARIOS = os.getenv("WHATSAPP_AVISOS_HORARIOS", "").strip()
+WHATSAPP_AVISOS_DESTINO = os.getenv("WHATSAPP_AVISOS_DESTINO", "").strip()
+
+
+def normalizar_texto_comparacao(texto: str) -> str:
+    """Normaliza texto removendo formatação do WhatsApp (*, _, ~, `) e símbolos/emojis para comparação segura."""
+    if not texto:
+        return ""
+    limpo = re.sub(r"[*_~`]+", "", str(texto)).lower()
+    tokens = re.findall(r"[0-9a-zà-ÿ]+", limpo)
+    return " ".join(tokens)
+
+
+def parsear_avisos_grupo(regras_raw: str = "") -> List[Dict[str, Any]]:
+    """Lê a lista JSON de avisos programados [{texto, ativo}]."""
+    bruto = (regras_raw or "").strip()
+    if not bruto:
+        return []
+    try:
+        dados = json.loads(bruto)
+    except Exception:
+        return []
+    if not isinstance(dados, list):
+        return []
+    resultado: List[Dict[str, Any]] = []
+    for item in dados:
+        if not isinstance(item, dict):
+            continue
+        texto = str(item.get("texto", "")).replace("\r\n", "\n").strip()
+        if not texto:
+            continue
+        resultado.append({"texto": texto, "ativo": bool(item.get("ativo", True))})
+    return resultado
+
+
+def serializar_avisos_grupo(avisos: List[Dict[str, Any]]) -> str:
+    """Serializa os avisos programados em JSON compacto de uma única linha para o .env."""
+    normalizados = []
+    for item in avisos or []:
+        if not isinstance(item, dict):
+            continue
+        texto = str(item.get("texto", "")).replace("\r\n", "\n").strip()
+        if not texto:
+            continue
+        normalizados.append({"texto": texto, "ativo": bool(item.get("ativo", True))})
+    return json.dumps(normalizados, ensure_ascii=False, separators=(",", ":"))
+
+
+def parsear_horarios_fixos(horarios_raw: str = "") -> List[str]:
+    """Extrai horários válidos (HH:MM) separados por vírgula/ponto e vírgula, ordenados e sem duplicidade."""
+    bruto = (horarios_raw or "").replace(";", ",")
+    encontrados = set()
+    for parte in bruto.split(","):
+        item = parte.strip()
+        m = re.match(r"^(\d{1,2})\s*[:hH]\s*(\d{1,2})$", item)
+        if not m:
+            continue
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            encontrados.add(f"{hh:02d}:{mm:02d}")
+    return sorted(encontrados)
+
+
+def formatar_resumo_avisos_grupo(
+    avisos: List[Dict[str, Any]],
+    horarios: List[str],
+    destino: str = "",
+) -> str:
+    """Gera resumo curto para exibir na aba Configurações."""
+    ativos = [a for a in (avisos or []) if isinstance(a, dict) and a.get("ativo", True) and str(a.get("texto", "")).strip()]
+    if not avisos:
+        return "Nenhum aviso configurado"
+    if not ativos:
+        return f"{len(avisos)} pausado(s) (nenhum ativo)"
+    hrs_txt = ", ".join(horarios[:3]) + (f" (+{len(horarios) - 3})" if len(horarios) > 3 else "") if horarios else "sem horários"
+    dest_info = f" -> {destino.strip()}" if (destino or "").strip() else ""
+    return f"{len(ativos)} aviso(s) | {hrs_txt}{dest_info}"
 
 # Configurações do ERP
 ERP_URL = os.getenv("ERP_URL", "").strip()

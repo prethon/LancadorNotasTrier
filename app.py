@@ -1,6 +1,7 @@
 import os
 import gc
 import csv
+import json
 import sys
 import time
 import queue
@@ -27,6 +28,7 @@ from src.config import (
     INTERVALO_MONITORAMENTO_SEGUNDOS,
     INTERVALO_CONCILIACAO_MINUTOS,
     INTERVALO_RELATORIO_MINUTOS,
+    LIMITE_RECHECAGEM_HORAS,
     ERP_URL,
     ERP_USUARIO,
     ERP_SENHA,
@@ -36,6 +38,9 @@ from src.config import (
     CHAVES_TIPOS_ALERTA,
     WHATSAPP_CHAT_ALVO,
     WHATSAPP_IGNORAR,
+    WHATSAPP_AVISOS_REGRAS,
+    WHATSAPP_AVISOS_HORARIOS,
+    WHATSAPP_AVISOS_DESTINO,
     EMAIL_SMTP_HOST,
     EMAIL_SMTP_PORT,
     EMAIL_REMETENTE,
@@ -45,6 +50,10 @@ from src.config import (
     serializar_regras_alertas,
     obter_destinos_por_tipo_alerta,
     formatar_resumo_regras_alertas,
+    parsear_avisos_grupo,
+    serializar_avisos_grupo,
+    parsear_horarios_fixos,
+    formatar_resumo_avisos_grupo,
     salvar_env,
 )
 import src.database as db_mod
@@ -70,6 +79,7 @@ from src.resilience import (
     HeartbeatMonitor,
     NotificadorEmailEmergencia,
     limpar_cache_chromium_seguro,
+    escrever_json_atomico,
 )
 from src.reporter import remover_nota_do_relatorio, registrar_nota_lancada, listar_resumo_relatorio
 from src.erp import ERPLancador
@@ -274,6 +284,17 @@ class App(tk.Tk):
         self.var_whatsapp_alerta_resumo = tk.StringVar(
             value=formatar_resumo_regras_alertas(self._regras_alerta_cache)
         )
+        self._avisos_grupo_lock = threading.Lock()
+        self._avisos_grupo_cache = parsear_avisos_grupo(WHATSAPP_AVISOS_REGRAS)
+        self._avisos_horarios_cache = parsear_horarios_fixos(WHATSAPP_AVISOS_HORARIOS)
+        self._avisos_destino_cache = WHATSAPP_AVISOS_DESTINO
+        self.var_whatsapp_avisos_resumo = tk.StringVar(
+            value=formatar_resumo_avisos_grupo(
+                self._avisos_grupo_cache,
+                self._avisos_horarios_cache,
+                self._avisos_destino_cache,
+            )
+        )
         self.var_whatsapp_chat = tk.StringVar(value=WHATSAPP_CHAT_ALVO)
         self.var_whatsapp_ignorar = tk.StringVar(value=WHATSAPP_IGNORAR)
         self._chat_alvo_cache = WHATSAPP_CHAT_ALVO
@@ -294,8 +315,11 @@ class App(tk.Tk):
         self._intervalo_cache = max(1, INTERVALO_MONITORAMENTO_SEGUNDOS)
         self._intervalo_conciliacao_cache = INTERVALO_CONCILIACAO_MINUTOS
         self._intervalo_relatorio_cache = INTERVALO_RELATORIO_MINUTOS
+        self._limite_rechecagem_horas_cache = LIMITE_RECHECAGEM_HORAS
+        self._erros_reabertos_auto = set()
         self.var_intervalo_conciliacao = tk.IntVar(value=INTERVALO_CONCILIACAO_MINUTOS)
         self.var_intervalo_relatorio = tk.IntVar(value=INTERVALO_RELATORIO_MINUTOS)
+        self.var_limite_rechecagem_horas = tk.IntVar(value=LIMITE_RECHECAGEM_HORAS)
 
         # Variáveis e caches thread-safe para E-mail de Emergência (SMTP)
         self.var_email_host = tk.StringVar(value=EMAIL_SMTP_HOST)
@@ -333,6 +357,10 @@ class App(tk.Tk):
         self.var_intervalo_relatorio.trace_add(
             "write",
             lambda *_: self._atualizar_cache_int("_intervalo_relatorio_cache", self.var_intervalo_relatorio),
+        )
+        self.var_limite_rechecagem_horas.trace_add(
+            "write",
+            lambda *_: self._atualizar_cache_int("_limite_rechecagem_horas_cache", self.var_limite_rechecagem_horas),
         )
 
         # Informações de Versão e Auto-Update
@@ -791,7 +819,7 @@ class App(tk.Tk):
         )
 
         frame_z2 = ttk.Frame(frame_zap)
-        frame_z2.pack(fill=tk.X)
+        frame_z2.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(frame_z2, text="Ignorar Grupos:", width=17).pack(side=tk.LEFT)
         ent_zap_ignorar = ttk.Entry(frame_z2, textvariable=self.var_whatsapp_ignorar, font=("Menlo", 9))
         ent_zap_ignorar.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -800,40 +828,84 @@ class App(tk.Tk):
             "Nomes ou partes de nomes separados por vírgula que o robô deve ignorar totalmente (ex: Diretoria, Faturamento).",
         )
 
+        frame_z3 = ttk.Frame(frame_zap)
+        frame_z3.pack(fill=tk.X)
+        ttk.Label(frame_z3, text="Avisos no Grupo:", width=17).pack(side=tk.LEFT)
+        ent_zap_avisos = ttk.Entry(
+            frame_z3,
+            textvariable=self.var_whatsapp_avisos_resumo,
+            font=("Menlo", 9),
+            state="readonly",
+        )
+        ent_zap_avisos.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._tip(
+            ent_zap_avisos,
+            "Mensagens de aviso enviadas automaticamente em rodízio nos horários fixos configurados.",
+        )
+
+        btn_config_avisos = ttk.Button(
+            frame_z3,
+            text="📢 Avisos no Grupo...",
+            command=self._abrir_gerenciador_avisos_grupo,
+        )
+        btn_config_avisos.pack(side=tk.RIGHT)
+        self._tip(
+            btn_config_avisos,
+            "Cadastre avisos com formatação e emojis do WhatsApp e defina os horários fixos de disparo.",
+        )
+
         frame_temporizadores = ttk.LabelFrame(aba_config, text=" ⏱️ Temporizadores Automáticos (em tempo real) ", padding=6)
         frame_temporizadores.pack(fill=tk.X, pady=(0, 5))
 
-        ttk.Label(frame_temporizadores, text="Conferir s/ Cadastro e Controlados (min):").pack(side=tk.LEFT, padx=(0, 6))
+        frame_t1 = ttk.Frame(frame_temporizadores)
+        frame_t1.pack(fill=tk.X, pady=(0, 4))
+
+        ttk.Label(frame_t1, text="Conferir Pendências (min):").pack(side=tk.LEFT, padx=(0, 6))
         spn_conciliacao = ttk.Spinbox(
-            frame_temporizadores,
+            frame_t1,
             from_=0,
             to=1440,
             width=5,
             textvariable=self.var_intervalo_conciliacao,
             command=self._salvar_configuracoes_interface,
         )
-        spn_conciliacao.pack(side=tk.LEFT, padx=(0, 20))
+        spn_conciliacao.pack(side=tk.LEFT, padx=(0, 18))
         self._tip(
             spn_conciliacao,
-            "Intervalo (em minutos) para checar no ERP se notas pendentes de cadastro ou controlados já foram lançadas.\nDigite 0 para desativar.",
+            "Intervalo (em minutos) para checar no ERP notas em s/ Cadastro, Controlados, Inexistentes e Outros Erros.\nDigite 0 para desativar.",
         )
 
-        ttk.Label(frame_temporizadores, text="Enviar Relatório WhatsApp (min):").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(frame_t1, text="Relatório WhatsApp (min):").pack(side=tk.LEFT, padx=(0, 6))
         spn_relatorio = ttk.Spinbox(
-            frame_temporizadores,
+            frame_t1,
             from_=0,
             to=1440,
             width=5,
             textvariable=self.var_intervalo_relatorio,
             command=self._salvar_configuracoes_interface,
         )
-        spn_relatorio.pack(side=tk.LEFT)
+        spn_relatorio.pack(side=tk.LEFT, padx=(0, 18))
         self._tip(
             spn_relatorio,
             "Intervalo (em minutos) para enviar o resumo consolidado de pendências no WhatsApp de Alertas.\nDigite 0 para desativar.",
         )
 
-        for spn in (spn_limite, spn_intervalo, spn_conciliacao, spn_relatorio):
+        ttk.Label(frame_t1, text="Rechecagem Inexist./Erros (h):").pack(side=tk.LEFT, padx=(0, 6))
+        spn_rechecagem = ttk.Spinbox(
+            frame_t1,
+            from_=0,
+            to=720,
+            width=5,
+            textvariable=self.var_limite_rechecagem_horas,
+            command=self._salvar_configuracoes_interface,
+        )
+        spn_rechecagem.pack(side=tk.LEFT)
+        self._tip(
+            spn_rechecagem,
+            "Janela máxima (em horas) para continuar conferindo notas em 'Inexistentes' e 'Outros Erros'.\nPadrão: 48h. Digite 0 para conferir sem limite de tempo.",
+        )
+
+        for spn in (spn_limite, spn_intervalo, spn_conciliacao, spn_relatorio, spn_rechecagem):
             spn.bind("<FocusOut>", lambda _e: self._salvar_configuracoes_interface())
 
         frame_email = ttk.LabelFrame(aba_config, text=" 📧 E-mail de Emergência (SMTP — Opcional) ", padding=6)
@@ -1277,6 +1349,218 @@ class App(tk.Tk):
         atualizar_tabela()
         ent_dest.focus_set()
 
+    def _obter_config_avisos_atual(self) -> tuple:
+        """Retorna cópia thread-safe (avisos, horarios, destino) dos avisos programados."""
+        with self._avisos_grupo_lock:
+            avisos = [dict(a) for a in self._avisos_grupo_cache]
+            horarios = list(self._avisos_horarios_cache)
+            destino = str(self._avisos_destino_cache or "")
+        return avisos, horarios, destino
+
+    def _definir_config_avisos(self, avisos: list, horarios_raw: str, destino: str) -> None:
+        """Atualiza em memória a configuração dos avisos programados e o resumo na aba."""
+        avisos_limpos = parsear_avisos_grupo(serializar_avisos_grupo(avisos))
+        horarios_limpos = parsear_horarios_fixos(horarios_raw)
+        destino_limpo = (destino or "").strip()
+        with self._avisos_grupo_lock:
+            self._avisos_grupo_cache = avisos_limpos
+            self._avisos_horarios_cache = horarios_limpos
+            self._avisos_destino_cache = destino_limpo
+        self.var_whatsapp_avisos_resumo.set(
+            formatar_resumo_avisos_grupo(avisos_limpos, horarios_limpos, destino_limpo)
+        )
+
+    def _abrir_gerenciador_avisos_grupo(self):
+        """Abre janela para cadastrar avisos periódicos do WhatsApp com formatação e horários fixos."""
+        dlg = tk.Toplevel(self)
+        dlg.title("Avisos Programados no Grupo — WhatsApp")
+        dlg.geometry("780x560")
+        dlg.minsize(680, 480)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        self.update_idletasks()
+        x = self.winfo_rootx() + max(20, (self.winfo_width() - 780) // 2)
+        y = self.winfo_rooty() + max(20, (self.winfo_height() - 560) // 2)
+        dlg.geometry(f"+{x}+{y}")
+
+        avisos_atuais, horarios_atuais, destino_atual = self._obter_config_avisos_atual()
+        avisos_edicao = [dict(a) for a in avisos_atuais]
+        indice_edicao = [None]
+
+        container = ttk.Frame(dlg, padding=12)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        # 1. Agendamento e Destino
+        frame_cfg = ttk.LabelFrame(container, text=" Agendamento (Rodízio 1 por vez, tolerância de 15 min) ", padding=8)
+        frame_cfg.pack(fill=tk.X, pady=(0, 8))
+
+        row_h = ttk.Frame(frame_cfg)
+        row_h.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row_h, text="Horários fixos (HH:MM):", width=24).pack(side=tk.LEFT)
+        var_horarios = tk.StringVar(value=", ".join(horarios_atuais))
+        ent_horarios = ttk.Entry(row_h, textvariable=var_horarios, font=("Menlo", 10))
+        ent_horarios.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(ent_horarios, "Horários separados por vírgula (ex: 09:00, 14:00, 17:00). Cada horário dispara 1x por dia.")
+
+        row_d = ttk.Frame(frame_cfg)
+        row_d.pack(fill=tk.X)
+        ttk.Label(row_d, text="Grupo/Chat (opcional):", width=24).pack(side=tk.LEFT)
+        var_destino = tk.StringVar(value=destino_atual)
+        ent_destino = ttk.Entry(row_d, textvariable=var_destino, font=("Menlo", 10))
+        ent_destino.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(
+            ent_destino,
+            "Deixe vazio para usar automaticamente o 'Grupo Exclusivo' configurado na aba Configurações.",
+        )
+
+        # 2. Editor de Mensagem com atalhos de formatação e emojis
+        frame_ed = ttk.LabelFrame(container, text=" Adicionar ou Editar Mensagem de Aviso ", padding=8)
+        frame_ed.pack(fill=tk.X, pady=(0, 8))
+
+        barra_fmt = ttk.Frame(frame_ed)
+        barra_fmt.pack(fill=tk.X, pady=(0, 4))
+        var_ativo = tk.BooleanVar(value=True)
+        ttk.Checkbutton(barra_fmt, text="Ativo", variable=var_ativo).pack(side=tk.LEFT, padx=(0, 12))
+
+        txt_msg = scrolledtext.ScrolledText(frame_ed, height=4, wrap=tk.WORD, font=("Arial", 10))
+
+        def envolver_selecao(marcador: str):
+            try:
+                if txt_msg.tag_ranges(tk.SEL):
+                    inicio, fim = txt_msg.index(tk.SEL_FIRST), txt_msg.index(tk.SEL_LAST)
+                    selecionado = txt_msg.get(inicio, fim)
+                    txt_msg.delete(inicio, fim)
+                    txt_msg.insert(inicio, f"{marcador}{selecionado}{marcador}")
+                    return
+            except Exception:
+                pass
+            txt_msg.insert(tk.INSERT, f"{marcador}texto{marcador}")
+            txt_msg.focus_set()
+
+        def inserir_texto(trecho: str):
+            txt_msg.insert(tk.INSERT, trecho)
+            txt_msg.focus_set()
+
+        ttk.Button(barra_fmt, text="*N*", width=4, command=lambda: envolver_selecao("*")).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(barra_fmt, text="_I_", width=4, command=lambda: envolver_selecao("_")).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(barra_fmt, text="~S~", width=4, command=lambda: envolver_selecao("~")).pack(side=tk.LEFT, padx=(0, 8))
+        for em in ("📢", "⚠️", "✅", "⏰", "📌", "💊"):
+            ttk.Button(barra_fmt, text=em, width=3, command=lambda e=em: inserir_texto(e + " ")).pack(side=tk.LEFT, padx=(0, 2))
+
+        txt_msg.pack(fill=tk.X, pady=(0, 6))
+
+        def limpar_editor():
+            indice_edicao[0] = None
+            txt_msg.delete("1.0", tk.END)
+            var_ativo.set(True)
+            for item in tree.selection():
+                tree.selection_remove(item)
+            txt_msg.focus_set()
+
+        def atualizar_tabela():
+            tree.delete(*tree.get_children())
+            for i, av in enumerate(avisos_edicao):
+                status_txt = "Ativo" if av.get("ativo", True) else "Pausado"
+                preview = " ".join(str(av.get("texto", "")).splitlines()).strip()
+                if len(preview) > 95:
+                    preview = preview[:92] + "..."
+                tree.insert("", tk.END, iid=str(i), values=(i + 1, status_txt, preview))
+
+        def aplicar_editor(silencioso: bool = False) -> bool:
+            texto = txt_msg.get("1.0", tk.END).replace("\r\n", "\n").strip()
+            if not texto:
+                if not silencioso:
+                    messagebox.showwarning("Aviso Vazio", "Digite o texto do aviso antes de adicionar.", parent=dlg)
+                return False
+            item = {"texto": texto, "ativo": bool(var_ativo.get())}
+            idx_atual = indice_edicao[0]
+            if idx_atual is not None and 0 <= idx_atual < len(avisos_edicao):
+                avisos_edicao[idx_atual] = item
+            else:
+                avisos_edicao.append(item)
+            atualizar_tabela()
+            limpar_editor()
+            return True
+
+        row_btns_ed = ttk.Frame(frame_ed)
+        row_btns_ed.pack(fill=tk.X)
+        ttk.Button(row_btns_ed, text="➕ Adicionar / Atualizar", command=aplicar_editor).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row_btns_ed, text="Limpar", command=limpar_editor).pack(side=tk.LEFT)
+
+        # 3. Lista de mensagens em rodízio
+        frame_lista = ttk.LabelFrame(container, text=" Mensagens Cadastradas (clique para editar; enviadas em rodízio) ", padding=8)
+        frame_lista.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        cols = ("ordem", "status", "texto")
+        tree = ttk.Treeview(frame_lista, columns=cols, show="headings", height=5, selectmode="browse")
+        tree.heading("ordem", text="#")
+        tree.heading("status", text="Status")
+        tree.heading("texto", text="Mensagem")
+        tree.column("ordem", width=40, minwidth=35, anchor="center")
+        tree.column("status", width=80, minwidth=70, anchor="center")
+        tree.column("texto", width=580, minwidth=240)
+
+        scroll = ttk.Scrollbar(frame_lista, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def ao_selecionar(_event=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            if not (0 <= idx < len(avisos_edicao)):
+                return
+            av = avisos_edicao[idx]
+            indice_edicao[0] = idx
+            txt_msg.delete("1.0", tk.END)
+            txt_msg.insert("1.0", av.get("texto", ""))
+            var_ativo.set(bool(av.get("ativo", True)))
+
+        tree.bind("<<TreeviewSelect>>", ao_selecionar)
+
+        def remover_selecionado():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Seleção", "Selecione uma mensagem na tabela para remover.", parent=dlg)
+                return
+            idx = int(sel[0])
+            if 0 <= idx < len(avisos_edicao):
+                avisos_edicao.pop(idx)
+                atualizar_tabela()
+                limpar_editor()
+
+        # 4. Rodapé
+        frame_rodape = ttk.Frame(container)
+        frame_rodape.pack(fill=tk.X)
+
+        ttk.Button(frame_rodape, text="🗑️ Remover Selecionada", command=remover_selecionado).pack(side=tk.LEFT)
+
+        def salvar_e_fechar():
+            if txt_msg.get("1.0", tk.END).strip():
+                aplicar_editor(silencioso=True)
+            horarios_raw = var_horarios.get().strip()
+            horarios_validos = parsear_horarios_fixos(horarios_raw)
+            if horarios_raw and not horarios_validos:
+                messagebox.showwarning(
+                    "Horários Inválidos",
+                    "Informe horários no formato HH:MM separados por vírgula (ex: 09:00, 14:00, 17:00).",
+                    parent=dlg,
+                )
+                return
+            self._definir_config_avisos(avisos_edicao, horarios_raw, var_destino.get())
+            self._salvar_configuracoes_interface()
+            print(f"[Painel] Avisos no grupo atualizados: {self.var_whatsapp_avisos_resumo.get()}")
+            dlg.destroy()
+
+        ttk.Button(frame_rodape, text="💾 Salvar e Aplicar", command=salvar_e_fechar).pack(side=tk.RIGHT)
+        ttk.Button(frame_rodape, text="Cancelar", command=dlg.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
+        atualizar_tabela()
+        txt_msg.focus_set()
+
     def _enviar_email_emergencia(
         self,
         assunto: str,
@@ -1472,9 +1756,11 @@ class App(tk.Tk):
             )
 
     @staticmethod
-    def _filtrar_inexistentes_recentes(notas: list, max_horas: int = 48) -> list:
-        """Mantém apenas notas 'nota_inexistente' criadas nas últimas max_horas para rechecagem."""
-        limite_dt = datetime.now() - timedelta(hours=max_horas)
+    def _filtrar_notas_recentes(notas: list, max_horas: int = 48) -> list:
+        """Mantém apenas notas criadas nas últimas max_horas (se max_horas <= 0, retorna todas)."""
+        if max_horas is None or int(max_horas) <= 0:
+            return list(notas)
+        limite_dt = datetime.now() - timedelta(hours=int(max_horas))
         recentes = []
         for nota in notas:
             criado_raw = str(nota.get("criado_em") or "").strip()
@@ -1487,6 +1773,8 @@ class App(tk.Tk):
             except ValueError:
                 recentes.append(nota)
         return recentes
+
+    _filtrar_inexistentes_recentes = _filtrar_notas_recentes
 
     @staticmethod
     def _notificar_conciliacao_whatsapp(zap_inst, nota: dict, msg_citada: str, desc_direta: str) -> None:
@@ -1568,10 +1856,40 @@ class App(tk.Tk):
                     self.after(0, self._atualizar_metricas)
                     self._notificar_conciliacao_whatsapp(zap_inst, nota, msg_citada, desc_direta)
 
-        notas_inexistentes = self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente"))
-        if notas_inexistentes:
-            print(f"[Painel] 🔍 Conferindo {len(notas_inexistentes)} nota(s) em 'Inexistentes' (últimas 48h) no ERP...")
-            for nota in notas_inexistentes:
+        max_horas = max(0, int(getattr(self, "_limite_rechecagem_horas_cache", LIMITE_RECHECAGEM_HORAS)))
+        desc_janela = f"últimas {max_horas}h" if max_horas > 0 else "sem limite"
+        erros_reabertos_auto = getattr(self, "_erros_reabertos_auto", None)
+        if erros_reabertos_auto is None:
+            erros_reabertos_auto = set()
+            self._erros_reabertos_auto = erros_reabertos_auto
+
+        pendencias_rechecagem = (
+            (
+                "nota_inexistente",
+                "notas_inexistentes.csv",
+                "Inexistentes",
+                "Nota antes inexistente encontrada em Importadas",
+                "✅ Essa nota já chegou e foi lançada no sistema.",
+                "que antes não constava no sistema",
+                False,
+            ),
+            (
+                "erro",
+                "outros_erros.csv",
+                "Outros Erros",
+                "Nota com erro anterior encontrada em Importadas",
+                "✅ Essa nota que havia dado erro já foi lançada no sistema.",
+                "que havia dado erro no lançamento",
+                True,
+            ),
+        )
+
+        for status_rec, arq_rec, rotulo_rec, desc_imp, msg_cit_rec, desc_dir_rec, limitar_reabertura in pendencias_rechecagem:
+            notas_rec = self._filtrar_notas_recentes(obter_notas_por_status(status_rec), max_horas=max_horas)
+            if not notas_rec:
+                continue
+            print(f"[Painel] 🔍 Conferindo {len(notas_rec)} nota(s) em '{rotulo_rec}' ({desc_janela}) no ERP...")
+            for nota in notas_rec:
                 if self.evento_parar.is_set():
                     return resolvidas
                 num = nota["numero_nota"]
@@ -1581,21 +1899,20 @@ class App(tk.Tk):
                 status_erp = erp_inst.verificar_status_nota_no_erp(num, verificar_nao_importadas=True)
                 if status_erp == "importada":
                     atualizar_status_nota(id_unico, "lancado", None)
-                    remover_nota_do_relatorio("notas_inexistentes.csv", num)
-                    registrar_nota_lancada(num, origem, "Nota antes inexistente encontrada em Importadas")
-                    print(f"[Painel] ✅ NF {num} (antes Inexistente) já consta em Importadas! Marcada como Lançada.")
+                    remover_nota_do_relatorio(arq_rec, num)
+                    registrar_nota_lancada(num, origem, desc_imp)
+                    print(f"[Painel] ✅ NF {num} ({rotulo_rec}) já consta em Importadas! Marcada como Lançada.")
                     resolvidas += 1
                     self.after(0, self._atualizar_metricas)
-                    self._notificar_conciliacao_whatsapp(
-                        zap_inst,
-                        nota,
-                        "✅ Essa nota já chegou e foi lançada no sistema.",
-                        "que antes não constava no sistema",
-                    )
+                    self._notificar_conciliacao_whatsapp(zap_inst, nota, msg_cit_rec, desc_dir_rec)
                 elif status_erp == "nao_importada":
+                    if limitar_reabertura and id_unico in erros_reabertos_auto:
+                        continue
                     reabrir_nota_por_numero(num)
-                    remover_nota_do_relatorio("notas_inexistentes.csv", num)
-                    print(f"[Painel] 📥 NF {num} (antes Inexistente) chegou em Não Importadas! Recolocada na fila para lançamento.")
+                    remover_nota_do_relatorio(arq_rec, num)
+                    if limitar_reabertura:
+                        erros_reabertos_auto.add(id_unico)
+                    print(f"[Painel] 📥 NF {num} ({rotulo_rec}) está em Não Importadas! Recolocada na fila para lançamento.")
                     resolvidas += 1
                     self.after(0, self._atualizar_metricas)
 
@@ -1604,15 +1921,17 @@ class App(tk.Tk):
     def _conferir_sem_cadastro_manual(self):
         if self.esta_executando:
             return
+        max_horas = max(0, int(getattr(self, "_limite_rechecagem_horas_cache", LIMITE_RECHECAGEM_HORAS)))
         total_aguardando = (
             len(obter_notas_por_status("produto_sem_cadastro"))
             + len(obter_notas_por_status("medicamento_controlado"))
-            + len(self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente")))
+            + len(self._filtrar_notas_recentes(obter_notas_por_status("nota_inexistente"), max_horas=max_horas))
+            + len(self._filtrar_notas_recentes(obter_notas_por_status("erro"), max_horas=max_horas))
         )
         if total_aguardando == 0:
             messagebox.showinfo(
                 "Conferir Pendentes Manuais",
-                "Não há notas em 's/ Cadastro', 'Controlados' ou 'Inexistentes' (48h) para conferir no momento.",
+                "Não há notas em 's/ Cadastro', 'Controlados', 'Inexistentes' ou 'Outros Erros' para conferir no momento.",
             )
             return
 
@@ -1630,7 +1949,8 @@ class App(tk.Tk):
             restantes = (
                 len(obter_notas_por_status("produto_sem_cadastro"))
                 + len(obter_notas_por_status("medicamento_controlado"))
-                + len(self._filtrar_inexistentes_recentes(obter_notas_por_status("nota_inexistente")))
+                + len(self._filtrar_notas_recentes(obter_notas_por_status("nota_inexistente"), max_horas=max_horas))
+                + len(self._filtrar_notas_recentes(obter_notas_por_status("erro"), max_horas=max_horas))
             )
             self.after(
                 0,
@@ -2024,6 +2344,7 @@ class App(tk.Tk):
                                 playwright_instance=p,
                                 chats_ignorar=self._ignorar_cache,
                                 chat_alvo=self._chat_alvo_cache,
+                                avisos_grupo=self._obter_config_avisos_atual()[0],
                             ) as zap:
                                 if not zap.abrir_e_garantir_login():
                                     self.after(0, lambda s=zap.status_conexao: self._atualizar_status_zap_ui(s))
@@ -2066,6 +2387,7 @@ class App(tk.Tk):
                                             # Atualiza filtros e parâmetros em tempo real de forma thread-safe
                                             zap.chats_ignorar = self._ignorar_cache
                                             zap.chat_alvo = self._chat_alvo_cache
+                                            zap.avisos_grupo = self._obter_config_avisos_atual()[0]
                                             regras_alerta = self._obter_regras_alerta_atual()
                                             limite = max(1, int(self._limite_cache))
                                             intervalo = max(1, int(self._intervalo_cache))
@@ -2166,6 +2488,9 @@ class App(tk.Tk):
                                                 self.heartbeat.pulsar("relatorio_horario")
                                                 self._enviar_relatorio_horario_whatsapp(zap, regras_alerta)
                                                 ultimo_relatorio_horario = time.time()
+
+                                            if zap.status_conexao == "conectado":
+                                                self._processar_avisos_programados_grupo(zap)
 
                                             # Backup automático e compactação WAL periódicos a cada 6 horas
                                             if time.time() - ultimo_backup >= 21600:
@@ -2543,6 +2868,69 @@ class App(tk.Tk):
             print(f"[WhatsApp - Relatório Horário] Aviso ao enviar resumo: {err}")
             return False
 
+    def _processar_avisos_programados_grupo(
+        self,
+        zap,
+        agora: Optional[datetime] = None,
+        estado_path: Optional[Path] = None,
+    ) -> Optional[str]:
+        """
+        Verifica horários fixos configurados (tolerância de 15 min, 1x por dia cada)
+        e envia o próximo aviso ativo em rodízio para o Grupo Exclusivo (ou destino opcional).
+        """
+        avisos, horarios, destino_custom = self._obter_config_avisos_atual()
+        avisos_ativos = [
+            str(a.get("texto", "")).strip()
+            for a in avisos
+            if isinstance(a, dict) and a.get("ativo", True) and str(a.get("texto", "")).strip()
+        ]
+        if not avisos_ativos or not horarios:
+            return None
+
+        destino = (destino_custom or "").strip() or (self._chat_alvo_cache or "").strip()
+        if not destino:
+            return None
+
+        agora_dt = agora or datetime.now()
+        hoje_str = agora_dt.strftime("%Y-%m-%d")
+        arq_estado = estado_path or (DATA_DIR / "avisos_estado.json")
+
+        estado = {"data": hoje_str, "disparados": [], "proximo_indice": 0}
+        if arq_estado.exists():
+            try:
+                lido = json.loads(arq_estado.read_text(encoding="utf-8"))
+                if isinstance(lido, dict):
+                    estado["proximo_indice"] = int(lido.get("proximo_indice", 0) or 0)
+                    if lido.get("data") == hoje_str and isinstance(lido.get("disparados"), list):
+                        estado["disparados"] = [str(h) for h in lido["disparados"]]
+            except Exception:
+                pass
+
+        for horario in horarios:
+            if horario in estado["disparados"]:
+                continue
+            try:
+                alvo_dt = datetime.strptime(f"{hoje_str} {horario}", "%Y-%m-%d %H:%M")
+            except ValueError:
+                continue
+            diff_min = (agora_dt - alvo_dt).total_seconds() / 60.0
+            if 0.0 <= diff_min <= 15.0:
+                idx = estado["proximo_indice"] % len(avisos_ativos)
+                texto_aviso = avisos_ativos[idx]
+                self._despachar_alerta_ou_enfileirar(zap, destino, texto_aviso)
+                estado["disparados"].append(horario)
+                estado["proximo_indice"] = (idx + 1) % len(avisos_ativos)
+                try:
+                    escrever_json_atomico(arq_estado, estado)
+                except Exception:
+                    pass
+                print(
+                    f"[WhatsApp - Aviso Programado] 📢 Aviso ({horario}) enviado para '{destino}' "
+                    f"(rodízio {idx + 1}/{len(avisos_ativos)})."
+                )
+                return texto_aviso
+        return None
+
     def _atualizar_metricas(self):
         try:
             stats = obter_resumo_estatisticas()
@@ -2628,12 +3016,16 @@ class App(tk.Tk):
         try:
             regras = self._obter_regras_alerta_atual()
             legado_ativos = ", ".join(r["destino"] for r in regras if r.get("ativo", True))
+            avisos_grp, horarios_grp, destino_grp = self._obter_config_avisos_atual()
             dados = {
                 "ERP_URL": self.var_erp_url.get().strip(),
                 "ERP_USUARIO": self.var_erp_usuario.get().strip(),
                 "ERP_SENHA": self.var_erp_senha.get().strip(),
                 "WHATSAPP_ALERTA": legado_ativos,
                 "WHATSAPP_ALERTAS_REGRAS": serializar_regras_alertas(regras),
+                "WHATSAPP_AVISOS_REGRAS": serializar_avisos_grupo(avisos_grp),
+                "WHATSAPP_AVISOS_HORARIOS": ", ".join(horarios_grp),
+                "WHATSAPP_AVISOS_DESTINO": destino_grp,
                 "WHATSAPP_CHAT_ALVO": self.var_whatsapp_chat.get().strip(),
                 "WHATSAPP_IGNORAR": self.var_whatsapp_ignorar.get().strip(),
                 "MODO_TESTE": "true" if self.var_modo_teste.get() else "false",
@@ -2662,6 +3054,10 @@ class App(tk.Tk):
                 pass
             try:
                 dados["INTERVALO_RELATORIO_MINUTOS"] = str(max(0, int(self.var_intervalo_relatorio.get())))
+            except (tk.TclError, ValueError):
+                pass
+            try:
+                dados["LIMITE_RECHECAGEM_HORAS"] = str(max(0, int(self.var_limite_rechecagem_horas.get())))
             except (tk.TclError, ValueError):
                 pass
             salvar_env(dados)

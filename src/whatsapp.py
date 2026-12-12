@@ -12,6 +12,7 @@ from .config import (
     ERROS_PRINTS_DIR,
     MODO_TESTE,
     DATA_DIR,
+    normalizar_texto_comparacao,
 )
 from .extractor import extrair_numeros_notas
 from .database import inserir_nota, obter_status_nota, agendar_verificacao_duplicidade
@@ -50,6 +51,7 @@ class WhatsAppMonitor:
         playwright_instance=None,
         chats_ignorar: Optional[str] = None,
         chat_alvo: Optional[str] = None,
+        avisos_grupo: Optional[List[Dict[str, Any]]] = None,
     ):
         if headless is None:
             self.headless = not MODO_TESTE
@@ -60,6 +62,7 @@ class WhatsAppMonitor:
         self._playwright = playwright_instance
         self.chats_ignorar = WHATSAPP_IGNORAR if chats_ignorar is None else chats_ignorar
         self.chat_alvo = WHATSAPP_CHAT_ALVO if chat_alvo is None else chat_alvo.strip()
+        self.avisos_grupo: List[Dict[str, Any]] = list(avisos_grupo or [])
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self._ciclo_varredura = 0
@@ -629,13 +632,29 @@ class WhatsAppMonitor:
             "ja chegou e foi lancada no sistema",
             "que antes não constava no sistema",
             "que antes nao constava no sistema",
+            "que havia dado erro",
+            "havia dado erro no lançamento",
+            "havia dado erro no lancamento",
             "já foi lançada no sistema",
             "ja foi lancada no sistema",
             "a nota ainda não chegou",
             "a nota ainda nao chegou",
             "cadastro de itens",
         )
-        return any(assinatura in texto_low for assinatura in assinaturas_alerta)
+        if any(assinatura in texto_low for assinatura in assinaturas_alerta):
+            return True
+
+        # Ignora também qualquer aviso programado configurado pelo usuário (mesmo após WhatsApp remover * / emojis)
+        avisos = getattr(self, "avisos_grupo", None) or []
+        if avisos:
+            norm_balao = normalizar_texto_comparacao(texto)
+            if norm_balao:
+                for aviso in avisos:
+                    raw_aviso = aviso.get("texto", "") if isinstance(aviso, dict) else str(aviso)
+                    norm_aviso = normalizar_texto_comparacao(raw_aviso)
+                    if norm_aviso and (norm_aviso in norm_balao or norm_balao == norm_aviso):
+                        return True
+        return False
 
     @staticmethod
     def _eh_balao_saida_propria(elemento, pre_text: str = "") -> bool:
