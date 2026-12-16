@@ -5,6 +5,7 @@ import json
 import sys
 import time
 import queue
+import hashlib
 import argparse
 import threading
 import subprocess
@@ -1400,23 +1401,20 @@ class App(tk.Tk):
         dlg.geometry(f"+{x}+{y}")
 
         avisos_atuais, horarios_atuais, destino_atual = self._obter_config_avisos_atual()
-        avisos_edicao = [dict(a) for a in avisos_atuais]
+        avisos_edicao = []
+        for a in avisos_atuais:
+            copia = dict(a)
+            if not copia.get("horarios") and horarios_atuais:
+                copia["horarios"] = list(horarios_atuais)
+            avisos_edicao.append(copia)
         indice_edicao = [None]
 
         container = ttk.Frame(dlg, padding=12)
         container.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Agendamento e Destino
-        frame_cfg = ttk.LabelFrame(container, text=" Agendamento (Rodízio 1 por vez, tolerância de 15 min) ", padding=8)
+        # 1. Destino
+        frame_cfg = ttk.LabelFrame(container, text=" Destino dos Avisos (tolerância de 15 min por horário) ", padding=8)
         frame_cfg.pack(fill=tk.X, pady=(0, 8))
-
-        row_h = ttk.Frame(frame_cfg)
-        row_h.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(row_h, text="Horários fixos (HH:MM):", width=24).pack(side=tk.LEFT)
-        var_horarios = tk.StringVar(value=", ".join(horarios_atuais))
-        ent_horarios = ttk.Entry(row_h, textvariable=var_horarios, font=("Menlo", 10))
-        ent_horarios.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._tip(ent_horarios, "Horários separados por vírgula (ex: 09:00, 14:00, 17:00). Cada horário dispara 1x por dia.")
 
         row_d = ttk.Frame(frame_cfg)
         row_d.pack(fill=tk.X)
@@ -1429,9 +1427,20 @@ class App(tk.Tk):
             "Deixe vazio para usar automaticamente o 'Grupo Exclusivo' configurado na aba Configurações.",
         )
 
-        # 2. Editor de Mensagem com atalhos de formatação e emojis
+        # 2. Editor de Mensagem com horários individuais, formatação e emojis
         frame_ed = ttk.LabelFrame(container, text=" Adicionar ou Editar Mensagem de Aviso ", padding=8)
         frame_ed.pack(fill=tk.X, pady=(0, 8))
+
+        row_hor_ed = ttk.Frame(frame_ed)
+        row_hor_ed.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row_hor_ed, text="Horários desta mensagem (HH:MM):", width=29).pack(side=tk.LEFT)
+        var_horarios_msg = tk.StringVar()
+        ent_horarios_msg = ttk.Entry(row_hor_ed, textvariable=var_horarios_msg, font=("Menlo", 10))
+        ent_horarios_msg.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._tip(
+            ent_horarios_msg,
+            "Horários exclusivos desta mensagem separados por vírgula (ex: 09:00, 14:30). Cada horário dispara 1x por dia.",
+        )
 
         barra_fmt = ttk.Frame(frame_ed)
         barra_fmt.pack(fill=tk.X, pady=(0, 4))
@@ -1468,6 +1477,7 @@ class App(tk.Tk):
         def limpar_editor():
             indice_edicao[0] = None
             txt_msg.delete("1.0", tk.END)
+            var_horarios_msg.set("")
             var_ativo.set(True)
             for item in tree.selection():
                 tree.selection_remove(item)
@@ -1477,10 +1487,11 @@ class App(tk.Tk):
             tree.delete(*tree.get_children())
             for i, av in enumerate(avisos_edicao):
                 status_txt = "Ativo" if av.get("ativo", True) else "Pausado"
+                hrs_txt = ", ".join(av.get("horarios") or []) or "Sem horário"
                 preview = " ".join(str(av.get("texto", "")).splitlines()).strip()
-                if len(preview) > 95:
-                    preview = preview[:92] + "..."
-                tree.insert("", tk.END, iid=str(i), values=(i + 1, status_txt, preview))
+                if len(preview) > 80:
+                    preview = preview[:77] + "..."
+                tree.insert("", tk.END, iid=str(i), values=(i + 1, status_txt, hrs_txt, preview))
 
         def aplicar_editor(silencioso: bool = False) -> bool:
             texto = txt_msg.get("1.0", tk.END).replace("\r\n", "\n").strip()
@@ -1488,7 +1499,16 @@ class App(tk.Tk):
                 if not silencioso:
                     messagebox.showwarning("Aviso Vazio", "Digite o texto do aviso antes de adicionar.", parent=dlg)
                 return False
-            item = {"texto": texto, "ativo": bool(var_ativo.get())}
+            horarios_raw = var_horarios_msg.get().strip()
+            horarios_validos = parsear_horarios_fixos(horarios_raw)
+            if horarios_raw and not horarios_validos:
+                messagebox.showwarning(
+                    "Horários Inválidos",
+                    "Informe horários no formato HH:MM separados por vírgula (ex: 09:00, 14:30).",
+                    parent=dlg,
+                )
+                return False
+            item = {"texto": texto, "horarios": horarios_validos, "ativo": bool(var_ativo.get())}
             idx_atual = indice_edicao[0]
             if idx_atual is not None and 0 <= idx_atual < len(avisos_edicao):
                 avisos_edicao[idx_atual] = item
@@ -1503,18 +1523,20 @@ class App(tk.Tk):
         ttk.Button(row_btns_ed, text="➕ Adicionar / Atualizar", command=aplicar_editor).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(row_btns_ed, text="Limpar", command=limpar_editor).pack(side=tk.LEFT)
 
-        # 3. Lista de mensagens em rodízio
-        frame_lista = ttk.LabelFrame(container, text=" Mensagens Cadastradas (clique para editar; enviadas em rodízio) ", padding=8)
+        # 3. Lista de mensagens com horários individuais
+        frame_lista = ttk.LabelFrame(container, text=" Mensagens Cadastradas (clique para editar; cada uma dispara nos seus horários) ", padding=8)
         frame_lista.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        cols = ("ordem", "status", "texto")
+        cols = ("ordem", "status", "horarios", "texto")
         tree = ttk.Treeview(frame_lista, columns=cols, show="headings", height=5, selectmode="browse")
         tree.heading("ordem", text="#")
         tree.heading("status", text="Status")
+        tree.heading("horarios", text="Horários")
         tree.heading("texto", text="Mensagem")
         tree.column("ordem", width=40, minwidth=35, anchor="center")
-        tree.column("status", width=80, minwidth=70, anchor="center")
-        tree.column("texto", width=580, minwidth=240)
+        tree.column("status", width=70, minwidth=65, anchor="center")
+        tree.column("horarios", width=150, minwidth=110, anchor="center")
+        tree.column("texto", width=440, minwidth=200)
 
         scroll = ttk.Scrollbar(frame_lista, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -1532,6 +1554,7 @@ class App(tk.Tk):
             indice_edicao[0] = idx
             txt_msg.delete("1.0", tk.END)
             txt_msg.insert("1.0", av.get("texto", ""))
+            var_horarios_msg.set(", ".join(av.get("horarios") or []))
             var_ativo.set(bool(av.get("ativo", True)))
 
         tree.bind("<<TreeviewSelect>>", ao_selecionar)
@@ -1579,8 +1602,14 @@ class App(tk.Tk):
             # Atualiza configuração em memória antes de enviar para o leitor do robô ignorar a mensagem
             avisos_temp = list(avisos_edicao)
             if not any(a.get("texto") == texto_teste for a in avisos_temp):
-                avisos_temp.append({"texto": texto_teste, "ativo": True})
-            self._definir_config_avisos(avisos_temp, var_horarios.get().strip(), var_destino.get())
+                avisos_temp.append(
+                    {
+                        "texto": texto_teste,
+                        "horarios": parsear_horarios_fixos(var_horarios_msg.get().strip()),
+                        "ativo": True,
+                    }
+                )
+            self._definir_config_avisos(avisos_temp, "", var_destino.get())
 
             if self.esta_executando:
                 enfileirar_pendencia_whatsapp("alerta", destino_teste, mensagem=texto_teste)
@@ -1639,17 +1668,9 @@ class App(tk.Tk):
 
         def salvar_e_fechar():
             if txt_msg.get("1.0", tk.END).strip():
-                aplicar_editor(silencioso=True)
-            horarios_raw = var_horarios.get().strip()
-            horarios_validos = parsear_horarios_fixos(horarios_raw)
-            if horarios_raw and not horarios_validos:
-                messagebox.showwarning(
-                    "Horários Inválidos",
-                    "Informe horários no formato HH:MM separados por vírgula (ex: 09:00, 14:00, 17:00).",
-                    parent=dlg,
-                )
-                return
-            self._definir_config_avisos(avisos_edicao, horarios_raw, var_destino.get())
+                if not aplicar_editor(silencioso=False):
+                    return
+            self._definir_config_avisos(avisos_edicao, "", var_destino.get())
             self._salvar_configuracoes_interface()
             print(f"[Painel] Avisos no grupo atualizados: {self.var_whatsapp_avisos_resumo.get()}")
             dlg.destroy()
@@ -3038,16 +3059,16 @@ class App(tk.Tk):
         estado_path: Optional[Path] = None,
     ) -> Optional[str]:
         """
-        Verifica horários fixos configurados (tolerância de 15 min, 1x por dia cada)
-        e envia o próximo aviso ativo em rodízio para o Grupo Exclusivo (ou destino opcional).
+        Verifica os horários individuais configurados em cada aviso ativo (tolerância de 15 min, 1x por dia)
+        e envia a mensagem correspondente para o Grupo Exclusivo (ou destino opcional).
         """
-        avisos, horarios, destino_custom = self._obter_config_avisos_atual()
+        avisos, horarios_legado, destino_custom = self._obter_config_avisos_atual()
         avisos_ativos = [
-            str(a.get("texto", "")).strip()
+            a
             for a in avisos
             if isinstance(a, dict) and a.get("ativo", True) and str(a.get("texto", "")).strip()
         ]
-        if not avisos_ativos or not horarios:
+        if not avisos_ativos:
             return None
 
         destino = (destino_custom or "").strip() or (self._chat_alvo_cache or "").strip()
@@ -3058,40 +3079,43 @@ class App(tk.Tk):
         hoje_str = agora_dt.strftime("%Y-%m-%d")
         arq_estado = estado_path or (DATA_DIR / "avisos_estado.json")
 
-        estado = {"data": hoje_str, "disparados": [], "proximo_indice": 0}
+        estado = {"data": hoje_str, "disparados": []}
         if arq_estado.exists():
             try:
                 lido = json.loads(arq_estado.read_text(encoding="utf-8"))
                 if isinstance(lido, dict):
-                    estado["proximo_indice"] = int(lido.get("proximo_indice", 0) or 0)
                     if lido.get("data") == hoje_str and isinstance(lido.get("disparados"), list):
                         estado["disparados"] = [str(h) for h in lido["disparados"]]
             except Exception:
                 pass
 
-        for horario in horarios:
-            if horario in estado["disparados"]:
+        for idx, aviso in enumerate(avisos_ativos):
+            texto_aviso = str(aviso.get("texto", "")).strip()
+            horarios_aviso = aviso.get("horarios") or horarios_legado or []
+            if not horarios_aviso:
                 continue
-            try:
-                alvo_dt = datetime.strptime(f"{hoje_str} {horario}", "%Y-%m-%d %H:%M")
-            except ValueError:
-                continue
-            diff_min = (agora_dt - alvo_dt).total_seconds() / 60.0
-            if 0.0 <= diff_min <= 15.0:
-                idx = estado["proximo_indice"] % len(avisos_ativos)
-                texto_aviso = avisos_ativos[idx]
-                self._despachar_alerta_ou_enfileirar(zap, destino, texto_aviso)
-                estado["disparados"].append(horario)
-                estado["proximo_indice"] = (idx + 1) % len(avisos_ativos)
+            assinatura_msg = hashlib.md5(texto_aviso.encode("utf-8")).hexdigest()[:8]
+
+            for horario in horarios_aviso:
+                chave_disparo = f"{assinatura_msg}@{horario}"
+                if chave_disparo in estado["disparados"]:
+                    continue
                 try:
-                    escrever_json_atomico(arq_estado, estado)
-                except Exception:
-                    pass
-                print(
-                    f"[WhatsApp - Aviso Programado] 📢 Aviso ({horario}) enviado para '{destino}' "
-                    f"(rodízio {idx + 1}/{len(avisos_ativos)})."
-                )
-                return texto_aviso
+                    alvo_dt = datetime.strptime(f"{hoje_str} {horario}", "%Y-%m-%d %H:%M")
+                except ValueError:
+                    continue
+                diff_min = (agora_dt - alvo_dt).total_seconds() / 60.0
+                if 0.0 <= diff_min <= 15.0:
+                    self._despachar_alerta_ou_enfileirar(zap, destino, texto_aviso)
+                    estado["disparados"].append(chave_disparo)
+                    try:
+                        escrever_json_atomico(arq_estado, estado)
+                    except Exception:
+                        pass
+                    print(
+                        f"[WhatsApp - Aviso Programado] 📢 Aviso #{idx + 1} ({horario}) enviado para '{destino}'."
+                    )
+                    return texto_aviso
         return None
 
     def _atualizar_metricas(self):

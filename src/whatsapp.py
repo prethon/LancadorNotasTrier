@@ -15,10 +15,54 @@ from .config import (
     normalizar_texto_comparacao,
 )
 from .extractor import extrair_numeros_notas
-from .database import inserir_nota, obter_status_nota, agendar_verificacao_duplicidade
+from .database import (
+    inserir_nota,
+    obter_status_nota,
+    agendar_verificacao_duplicidade,
+    enfileirar_pendencia_whatsapp,
+)
 from .diagnostics import registrar_excecao_log, salvar_screenshot_diagnostico
 from .resilience import escrever_json_atomico
 from .reporter import registrar_duplicidade
+
+MENSAGENS_REENVIO_PENDENTE: Dict[str, str] = {
+    "produto_sem_cadastro": (
+        "⏳ Calma! A *NF {num}* já foi recebida e ainda não foi lançada porque está "
+        "*aguardando cadastro de produto* no sistema."
+    ),
+    "medicamento_controlado": (
+        "⏳ Calma! A *NF {num}* já foi recebida e ainda não foi lançada porque é "
+        "*medicamento controlado* (aguardando lançamento manual)."
+    ),
+    "nota_inexistente": (
+        "⏳ Calma! A *NF {num}* ainda não foi lançada porque *ainda não apareceu no sistema* "
+        "(seguimos conferindo automaticamente)."
+    ),
+    "erro": (
+        "⏳ Calma! A *NF {num}* já está registrada e ainda não foi lançada porque teve uma "
+        "*pendência no lançamento* (seguimos acompanhando)."
+    ),
+    "pendente": (
+        "⏳ Calma! A *NF {num}* já está na fila e está sendo processada pelo sistema."
+    ),
+    "aguardando_retry": (
+        "⏳ Calma! A *NF {num}* já está na fila e terá nova tentativa automática em instantes."
+    ),
+    "verificar_duplicidade": (
+        "⏳ Calma! A *NF {num}* já está sendo conferida no sistema."
+    ),
+}
+
+
+def obter_mensagem_reenvio_pendente(status_atual: Optional[str], numero_nota: str) -> Optional[str]:
+    """Retorna a mensagem de tranquilização quando uma NF ainda pendente é reenviada no WhatsApp."""
+    if not status_atual:
+        return None
+    template = MENSAGENS_REENVIO_PENDENTE.get(str(status_atual).strip())
+    if not template:
+        return None
+    return template.format(num=str(numero_nota).strip())
+
 
 CHECKPOINT_FILE = DATA_DIR / "whatsapp_checkpoint.json"
 
@@ -640,6 +684,21 @@ class WhatsAppMonitor:
             "a nota ainda não chegou",
             "a nota ainda nao chegou",
             "cadastro de itens",
+            "calma! a *nf",
+            "calma! a nf",
+            "aguardando cadastro de produto no sistema",
+            "aguardando lançamento manual)",
+            "aguardando lancamento manual)",
+            "ainda não apareceu no sistema",
+            "ainda nao apareceu no sistema",
+            "pendência no lançamento",
+            "pendencia no lancamento",
+            "já está na fila e está sendo processada",
+            "ja esta na fila e esta sendo processada",
+            "nova tentativa automática em instantes",
+            "nova tentativa automatica em instantes",
+            "já está sendo conferida no sistema",
+            "ja esta sendo conferida no sistema",
         )
         if any(assinatura in texto_low for assinatura in assinaturas_alerta):
             return True
@@ -712,6 +771,7 @@ class WhatsAppMonitor:
 
         novas_notas: List[str] = []
         novos_ids: List[str] = []
+        reenvios_para_avisar: List[Tuple[str, str, str]] = []
 
         # Lê as últimas 30 mensagens para performance e precisão
         inicio = max(0, total_elementos - 30)
@@ -810,9 +870,35 @@ class WhatsAppMonitor:
                                     print(f"  -> [DUPLICIDADE] Nº {num} ({origem_especifica}) já lançada antes. Registrada em duplicidades.csv.")
                             else:
                                 print(f"  -> [INFO] Nº {num} ({origem_especifica}) já estava no banco de dados (status: {status_atual}).")
+                                msg_calma = obter_mensagem_reenvio_pendente(status_atual, num)
+                                if msg_calma:
+                                    reenvios_para_avisar.append((num, origem_especifica, msg_calma))
 
             except Exception as err:
                 continue
+
+        for num_av, orig_av, msg_av in reenvios_para_avisar:
+            respondeu = False
+            try:
+                respondeu = bool(
+                    self.responder_mensagem_nota(
+                        num_av,
+                        msg_av,
+                        origem_contato=orig_av,
+                        mensagem_fallback=msg_av,
+                        max_rolagens=0,
+                    )
+                )
+            except Exception as err_av:
+                print(f"  [WhatsApp] Aviso ao responder reenvio da NF {num_av}: {err_av}")
+            if not respondeu:
+                enfileirar_pendencia_whatsapp(
+                    "resposta",
+                    nome_contato,
+                    numero_nota=num_av,
+                    mensagem=msg_av,
+                    mensagem_fallback=msg_av,
+                )
 
         return novas_notas, novos_ids
 

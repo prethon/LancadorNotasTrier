@@ -163,8 +163,18 @@ def normalizar_texto_comparacao(texto: str) -> str:
     return " ".join(tokens)
 
 
+def _normalizar_horarios_item(horarios_raw: Any) -> List[str]:
+    """Normaliza lista ou string de horários de um aviso individual para ['HH:MM', ...]."""
+    if isinstance(horarios_raw, (list, tuple, set)):
+        joined = ", ".join(str(h) for h in horarios_raw if h is not None)
+        return parsear_horarios_fixos(joined)
+    if isinstance(horarios_raw, str):
+        return parsear_horarios_fixos(horarios_raw)
+    return []
+
+
 def parsear_avisos_grupo(regras_raw: str = "") -> List[Dict[str, Any]]:
-    """Lê a lista JSON de avisos programados [{texto, ativo}]."""
+    """Lê a lista JSON de avisos programados [{texto, horarios, ativo}]."""
     bruto = (regras_raw or "").strip()
     if not bruto:
         return []
@@ -181,7 +191,8 @@ def parsear_avisos_grupo(regras_raw: str = "") -> List[Dict[str, Any]]:
         texto = str(item.get("texto", "")).replace("\r\n", "\n").strip()
         if not texto:
             continue
-        resultado.append({"texto": texto, "ativo": bool(item.get("ativo", True))})
+        horarios = _normalizar_horarios_item(item.get("horarios"))
+        resultado.append({"texto": texto, "horarios": horarios, "ativo": bool(item.get("ativo", True))})
     return resultado
 
 
@@ -194,7 +205,8 @@ def serializar_avisos_grupo(avisos: List[Dict[str, Any]]) -> str:
         texto = str(item.get("texto", "")).replace("\r\n", "\n").strip()
         if not texto:
             continue
-        normalizados.append({"texto": texto, "ativo": bool(item.get("ativo", True))})
+        horarios = _normalizar_horarios_item(item.get("horarios"))
+        normalizados.append({"texto": texto, "horarios": horarios, "ativo": bool(item.get("ativo", True))})
     return json.dumps(normalizados, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -215,7 +227,7 @@ def parsear_horarios_fixos(horarios_raw: str = "") -> List[str]:
 
 def formatar_resumo_avisos_grupo(
     avisos: List[Dict[str, Any]],
-    horarios: List[str],
+    horarios: Optional[List[str]] = None,
     destino: str = "",
 ) -> str:
     """Gera resumo curto para exibir na aba Configurações."""
@@ -224,7 +236,16 @@ def formatar_resumo_avisos_grupo(
         return "Nenhum aviso configurado"
     if not ativos:
         return f"{len(avisos)} pausado(s) (nenhum ativo)"
-    hrs_txt = ", ".join(horarios[:3]) + (f" (+{len(horarios) - 3})" if len(horarios) > 3 else "") if horarios else "sem horários"
+    horarios_unicos = sorted(
+        {h for a in ativos for h in _normalizar_horarios_item(a.get("horarios"))}
+    )
+    if not horarios_unicos and horarios:
+        horarios_unicos = sorted({h for h in horarios if h})
+    hrs_txt = (
+        ", ".join(horarios_unicos[:3]) + (f" (+{len(horarios_unicos) - 3})" if len(horarios_unicos) > 3 else "")
+        if horarios_unicos
+        else "sem horários"
+    )
     dest_info = f" -> {destino.strip()}" if (destino or "").strip() else ""
     return f"{len(ativos)} aviso(s) | {hrs_txt}{dest_info}"
 
