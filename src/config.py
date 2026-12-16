@@ -1,8 +1,9 @@
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
 # Diretório base do projeto (relativo e portátil)
@@ -60,6 +61,20 @@ TIPOS_ALERTA_WHATSAPP = [
 CHAVES_TIPOS_ALERTA = [item[0] for item in TIPOS_ALERTA_WHATSAPP]
 
 
+def normalizar_hora_hhmm(valor: Any) -> str:
+    """Normaliza horário no formato HH:MM; retorna '' se vazio ou inválido."""
+    bruto = str(valor or "").strip()
+    if not bruto:
+        return ""
+    m = re.match(r"^(\d{1,2})\s*[:hH]\s*(\d{1,2})$", bruto)
+    if not m:
+        return ""
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return f"{hh:02d}:{mm:02d}"
+    return ""
+
+
 def _normalizar_lista_regras(itens: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Normaliza e deduplica regras de destinatários de alerta no WhatsApp."""
     validos = set(CHAVES_TIPOS_ALERTA)
@@ -80,11 +95,18 @@ def _normalizar_lista_regras(itens: List[Dict[str, Any]]) -> List[Dict[str, Any]
             raw_tipos = [raw_tipos]
         tipos_set = {str(t).strip() for t in raw_tipos if str(t).strip() in validos}
         tipos_ord = [k for k in CHAVES_TIPOS_ALERTA if k in tipos_set]
+        hora_inicio = normalizar_hora_hhmm(item.get("hora_inicio", ""))
+        hora_fim = normalizar_hora_hhmm(item.get("hora_fim", ""))
+        if not (hora_inicio and hora_fim):
+            hora_inicio = ""
+            hora_fim = ""
         resultado.append(
             {
                 "destino": destino,
                 "ativo": bool(item.get("ativo", True)),
                 "tipos": tipos_ord,
+                "hora_inicio": hora_inicio,
+                "hora_fim": hora_fim,
             }
         )
     return resultado
@@ -116,12 +138,37 @@ def serializar_regras_alertas(regras: List[Dict[str, Any]]) -> str:
     return json.dumps(normalizadas, ensure_ascii=False, separators=(",", ":"))
 
 
-def obter_destinos_por_tipo_alerta(regras: List[Dict[str, Any]], tipo_alerta: str) -> List[str]:
-    """Retorna todos os destinatários ativos inscritos no tipo de alerta especificado."""
+def regra_no_horario_permitido(regra: Dict[str, Any], agora: Optional[datetime] = None) -> bool:
+    """Verifica se a regra está dentro da janela [hora_inicio, hora_fim]. Sem janela = 24h."""
+    if not isinstance(regra, dict):
+        return False
+    ini_str = normalizar_hora_hhmm(regra.get("hora_inicio", ""))
+    fim_str = normalizar_hora_hhmm(regra.get("hora_fim", ""))
+    if not ini_str or not fim_str:
+        return True
+    agora_dt = agora or datetime.now()
+    atual_min = agora_dt.hour * 60 + agora_dt.minute
+    ini_h, ini_m = map(int, ini_str.split(":"))
+    fim_h, fim_m = map(int, fim_str.split(":"))
+    ini_min = ini_h * 60 + ini_m
+    fim_min = fim_h * 60 + fim_m
+    if ini_min <= fim_min:
+        return ini_min <= atual_min <= fim_min
+    return atual_min >= ini_min or atual_min <= fim_min
+
+
+def obter_destinos_por_tipo_alerta(
+    regras: List[Dict[str, Any]],
+    tipo_alerta: str,
+    agora: Optional[datetime] = None,
+) -> List[str]:
+    """Retorna todos os destinatários ativos, no horário permitido e inscritos no tipo de alerta."""
     destinos: List[str] = []
     vistos = set()
     for regra in regras or []:
         if not isinstance(regra, dict) or not regra.get("ativo", True):
+            continue
+        if not regra_no_horario_permitido(regra, agora=agora):
             continue
         destino = str(regra.get("destino", "")).strip()
         if not destino or destino.lower() in vistos:
@@ -141,7 +188,12 @@ def formatar_resumo_regras_alertas(regras: List[Dict[str, Any]]) -> str:
             return f"{len(inativos)} pausado(s) (nenhum ativo)"
         return "Nenhum destinatário configurado"
     total_tipos = len(CHAVES_TIPOS_ALERTA)
-    trechos = [f"{r['destino']} ({len(r.get('tipos') or [])}/{total_tipos})" for r in ativos]
+    trechos = []
+    for r in ativos:
+        ini = r.get("hora_inicio") or ""
+        fim = r.get("hora_fim") or ""
+        jan = f" {ini}-{fim}" if ini and fim else ""
+        trechos.append(f"{r['destino']} ({len(r.get('tipos') or [])}/{total_tipos}{jan})")
     if len(trechos) <= 2:
         return ", ".join(trechos)
     return f"{len(ativos)} contatos: {', '.join(trechos[:2])} (+{len(ativos) - 2})"

@@ -1,5 +1,5 @@
 {
-  "versao": "1.2.47",
+  "versao": "1.2.48",
   "data_lancamento": "2026-12-16",
-  "descricao": "Atualização automática: app.py, src/config.py, src/whatsapp.py"
+  "descricao": "Atualização automática: app.py, src/config.py"
 }

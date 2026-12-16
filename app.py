@@ -54,6 +54,7 @@ from src.config import (
     parsear_avisos_grupo,
     serializar_avisos_grupo,
     parsear_horarios_fixos,
+    normalizar_hora_hhmm,
     formatar_resumo_avisos_grupo,
     salvar_env,
 )
@@ -1216,6 +1217,21 @@ class App(tk.Tk):
         chk_ativo = ttk.Checkbutton(row_top, text="Ativo", variable=var_ativo)
         chk_ativo.pack(side=tk.LEFT, padx=(0, 10))
 
+        row_hor = ttk.Frame(frame_form)
+        row_hor.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(row_hor, text="Horário de envio (HH:MM):").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(row_hor, text="das").pack(side=tk.LEFT, padx=(0, 4))
+        var_hora_ini = tk.StringVar()
+        ent_hora_ini = ttk.Entry(row_hor, textvariable=var_hora_ini, width=7, font=("Menlo", 10))
+        ent_hora_ini.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(row_hor, text="até").pack(side=tk.LEFT, padx=(0, 4))
+        var_hora_fim = tk.StringVar()
+        ent_hora_fim = ttk.Entry(row_hor, textvariable=var_hora_fim, width=7, font=("Menlo", 10))
+        ent_hora_fim.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(row_hor, text="(deixe vazio para receber 24h)", foreground="#666").pack(side=tk.LEFT)
+        self._tip(ent_hora_ini, "Hora inicial do expediente (ex: 08:00). Fora desse horário, este contato não recebe alertas.")
+        self._tip(ent_hora_fim, "Hora final do expediente (ex: 18:00). Deixe ambos vazios para enviar a qualquer hora.")
+
         frame_checks_hdr = ttk.Frame(frame_form)
         frame_checks_hdr.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(frame_checks_hdr, text="Quais alertas este contato deve receber:").pack(side=tk.LEFT)
@@ -1240,6 +1256,8 @@ class App(tk.Tk):
             indice_edicao[0] = None
             var_dest.set("")
             var_ativo.set(True)
+            var_hora_ini.set("")
+            var_hora_fim.set("")
             marcar_todos(True)
             for item in tree.selection():
                 tree.selection_remove(item)
@@ -1256,13 +1274,35 @@ class App(tk.Tk):
                 else:
                     desc_tipos = ", ".join(mapa_titulos.get(k, k) for k in tipos)
                 status_txt = "Ativo" if regra.get("ativo", True) else "Pausado"
-                tree.insert("", tk.END, iid=str(i), values=(regra["destino"], status_txt, desc_tipos))
+                ini_r = regra.get("hora_inicio") or ""
+                fim_r = regra.get("hora_fim") or ""
+                horario_txt = f"{ini_r} - {fim_r}" if ini_r and fim_r else "24h"
+                tree.insert("", tk.END, iid=str(i), values=(regra["destino"], status_txt, horario_txt, desc_tipos))
 
         def aplicar_formulario(silencioso: bool = False) -> bool:
             destino = var_dest.get().strip()
             if not destino:
                 if not silencioso:
                     messagebox.showwarning("Campo Vazio", "Informe o número com DDI+DDD ou o nome do contato.", parent=dlg)
+                return False
+
+            ini_raw = var_hora_ini.get().strip()
+            fim_raw = var_hora_fim.get().strip()
+            ini_norm = normalizar_hora_hhmm(ini_raw)
+            fim_norm = normalizar_hora_hhmm(fim_raw)
+            if bool(ini_raw) != bool(fim_raw):
+                messagebox.showwarning(
+                    "Horário Incompleto",
+                    "Preencha tanto o horário inicial quanto o final (ex: 08:00 até 18:00), ou deixe ambos vazios para 24h.",
+                    parent=dlg,
+                )
+                return False
+            if (ini_raw and not ini_norm) or (fim_raw and not fim_norm):
+                messagebox.showwarning(
+                    "Horário Inválido",
+                    "Informe os horários no formato HH:MM (ex: 08:00 e 18:00).",
+                    parent=dlg,
+                )
                 return False
 
             tipos_sel = [k for k in CHAVES_TIPOS_ALERTA if var_tipos[k].get()]
@@ -1274,7 +1314,13 @@ class App(tk.Tk):
                 )
                 return False
 
-            novo_item = {"destino": destino, "ativo": bool(var_ativo.get()), "tipos": tipos_sel}
+            novo_item = {
+                "destino": destino,
+                "ativo": bool(var_ativo.get()),
+                "tipos": tipos_sel,
+                "hora_inicio": ini_norm,
+                "hora_fim": fim_norm,
+            }
             idx_dup = next(
                 (i for i, r in enumerate(regras_edicao) if r["destino"].strip().lower() == destino.lower()),
                 None,
@@ -1302,14 +1348,16 @@ class App(tk.Tk):
         frame_lista = ttk.LabelFrame(container, text=" Destinatários Configurados (clique em um item para editar) ", padding=8)
         frame_lista.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        cols = ("destino", "status", "alertas")
+        cols = ("destino", "status", "horario", "alertas")
         tree = ttk.Treeview(frame_lista, columns=cols, show="headings", height=6, selectmode="browse")
         tree.heading("destino", text="Número / Contato")
         tree.heading("status", text="Status")
+        tree.heading("horario", text="Horário")
         tree.heading("alertas", text="Alertas Recebidos")
-        tree.column("destino", width=180, minwidth=120)
-        tree.column("status", width=80, minwidth=70, anchor="center")
-        tree.column("alertas", width=430, minwidth=200)
+        tree.column("destino", width=165, minwidth=110)
+        tree.column("status", width=70, minwidth=65, anchor="center")
+        tree.column("horario", width=110, minwidth=90, anchor="center")
+        tree.column("alertas", width=345, minwidth=180)
 
         scroll = ttk.Scrollbar(frame_lista, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -1327,6 +1375,8 @@ class App(tk.Tk):
             indice_edicao[0] = idx
             var_dest.set(regra["destino"])
             var_ativo.set(bool(regra.get("ativo", True)))
+            var_hora_ini.set(regra.get("hora_inicio") or "")
+            var_hora_fim.set(regra.get("hora_fim") or "")
             tipos_item = set(regra.get("tipos") or [])
             for k, v in var_tipos.items():
                 v.set(k in tipos_item)
